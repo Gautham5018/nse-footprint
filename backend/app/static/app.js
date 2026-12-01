@@ -50,6 +50,7 @@ async function start() {
   connect();
   loadJournal();
   setInterval(loadJournal, 30000);
+  loadPnl(); setInterval(loadPnl, 30000);
 }
 
 function buildControls(st) {
@@ -151,6 +152,7 @@ function levels(s) {
 }
 function renderSignals(sigs) {
   const pend = sigs.filter((s) => s.status === 'PENDING');
+  alertNew(pend);
   $('#sigCount').textContent = pend.length ? `${pend.length} active` : 'none active';
   const box = $('#signals');
   const items = sigs.slice(0, 8).map((s) => {
@@ -215,15 +217,16 @@ $('#stopRows').oninput = () => S.snap && renderTop(S.snap);
 document.querySelectorAll('.tabs button').forEach((b) => b.onclick = () => {
   document.querySelectorAll('.tabs button').forEach((x) => x.setAttribute('aria-selected', x === b));
   document.querySelectorAll('.tabpane').forEach((p) => (p.hidden = p.id !== 'tab-' + b.dataset.tab));
-  if (b.dataset.tab !== 'rules') loadJournal();
+  const t = b.dataset.tab;
+  if (t === 'pnl') loadPnl(); else if (t === 'backtest') loadBacktest(); else if (t !== 'rules') loadJournal();
 });
 
 async function loadJournal() {
   let j; try { j = await api('/api/journal'); } catch { return; }
   const th = (...h) => el('tr', {}, ...h.map((x) => el('th', { text: x })));
-  const stats = el('table', {}, el('thead', {}, th('Setup', 'Mode', 'Trades', 'Win rate', 'Avg R', 'P&L ₹')),
-    el('tbody', {}, ...(j.stats.length ? j.stats.map((s) => el('tr', {}, ...[s.setup.replaceAll('_', ' ').toLowerCase(), s.mode, s.trades, s.win_rate + '%', s.avg_r ?? '—', sgn(s.pnl)].map((v) => el('td', { text: String(v) }))))
-      : [el('tr', {}, el('td', { colspan: 6, class: 'muted', text: 'No closed trades yet. Hit rates build up from paper and live trades.' }))])));
+  const stats = el('table', {}, el('thead', {}, th('Setup', 'Mode', 'Trades', 'Win rate', 'Avg R', 'Profit factor', 'P&L ₹')),
+    el('tbody', {}, ...(j.stats.length ? j.stats.map((s) => el('tr', {}, ...[s.setup.replaceAll('_', ' ').toLowerCase(), s.mode, s.trades, s.win_rate + '%', s.avg_r ?? '—', s.profit_factor ?? '—', sgn(s.pnl)].map((v) => el('td', { text: String(v) }))))
+      : [el('tr', {}, el('td', { colspan: 7, class: 'muted', text: 'No closed trades yet. Hit rates build up from paper and live trades.' }))])));
   const trades = el('table', {}, el('thead', {}, th('Day', 'Instrument', 'Setup', 'Side', 'Mode', 'Units', 'Entry', 'Exit', 'Reason', 'P&L ₹')),
     el('tbody', {}, ...j.trades.slice(0, 100).map((t) => el('tr', {}, ...[t.day, t.sym, t.setup.replaceAll('_', ' ').toLowerCase(), t.side, t.mode, t.units, fmt(t.entry), fmt(t.exit_px), (t.exit_reason || '').toLowerCase(), sgn(t.pnl)].map((v) => el('td', { text: String(v) }))))));
   $('#tab-journal').replaceChildren(el('div', { class: 'tw' }, stats), el('h2', { text: 'Closed trades', style: 'margin:12px 0 6px' }), el('div', { class: 'tw' }, trades));
@@ -370,3 +373,124 @@ function hover(e) {
 }
 
 start().catch(() => showLogin());
+
+// ---------- alerts ----------
+const seenSig = new Set(); let sigInit = false;
+$('#alerts').checked = localStorage.getItem('fp_alerts') === '1';
+$('#alerts').onchange = async (e) => {
+  localStorage.setItem('fp_alerts', e.target.checked ? '1' : '0');
+  if (e.target.checked && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+  if (e.target.checked) beep();
+};
+function beep() {
+  try { const a = new (window.AudioContext || window.webkitAudioContext)(); const o = a.createOscillator(), g = a.createGain();
+    o.frequency.value = 880; g.gain.setValueAtTime(.15, a.currentTime); g.gain.exponentialRampToValueAtTime(.001, a.currentTime + .4);
+    o.connect(g).connect(a.destination); o.start(); o.stop(a.currentTime + .4); } catch {}
+}
+function alertNew(pend) {
+  const fresh = pend.filter((s) => !seenSig.has(s.id));
+  fresh.forEach((s) => seenSig.add(s.id));
+  if (!sigInit) { sigInit = true; return; }
+  if (!fresh.length || !$('#alerts').checked) return;
+  beep();
+  for (const s of fresh) {
+    const msg = `${s.sym} ${s.side} · ${s.setup.replaceAll('_', ' ').toLowerCase()} · SL ${fmt(s.stop)} T1 ${fmt(s.t1)}`;
+    toast('New signal: ' + msg);
+    if ('Notification' in window && Notification.permission === 'granted' && document.hidden) new Notification('OrderFlow signal', { body: msg, tag: 'sig' + s.id });
+  }
+}
+
+// ---------- P&L charts ----------
+function periodChart(box, rows, labelKey) {
+  const wrap = el('div', { class: 'pchart' }), c = el('canvas', { role: 'img', 'aria-label': 'P&L per period with cumulative line' });
+  wrap.append(c); box.append(wrap);
+  requestAnimationFrame(() => {
+    const W = wrap.clientWidth, H = wrap.clientHeight, d = devicePixelRatio || 1; c.width = W * d; c.height = H * d;
+    const g = c.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0);
+    if (!rows.length) { g.fillStyle = C.muted; g.font = '12px Inter'; g.fillText('No closed trades in this view yet.', 10, 24); return; }
+    const L = 64, R = 10, T = 10, B = 24, n = rows.length;
+    const vals = rows.flatMap((r) => [r.pnl, r.cum, 0]); const lo = Math.min(...vals), hi = Math.max(...vals), rng = hi - lo || 1;
+    const y = (v) => T + (hi - v) / rng * (H - T - B), bw = (W - L - R) / n;
+    g.font = '11px "JetBrains Mono", monospace'; g.fillStyle = C.muted; g.textAlign = 'right';
+    for (let k = 0; k <= 4; k++) { const v = lo + rng * k / 4; g.fillText('₹' + fmtK(Math.abs(Math.round(v))) .replace(/^/, v < 0 ? '−' : ''), L - 6, y(v) + 4);
+      g.strokeStyle = C.grid; g.beginPath(); g.moveTo(L, Math.round(y(v)) + .5); g.lineTo(W - R, Math.round(y(v)) + .5); g.stroke(); }
+    g.strokeStyle = C.axis; g.beginPath(); g.moveTo(L, Math.round(y(0)) + .5); g.lineTo(W - R, Math.round(y(0)) + .5); g.stroke();
+    const barW = Math.max(1, Math.min(48, bw * .7));
+    rows.forEach((r, i) => { g.fillStyle = r.pnl >= 0 ? C.buy : C.sell; const x = L + i * bw + (bw - barW) / 2; g.fillRect(x, Math.min(y(r.pnl), y(0)), barW, Math.abs(y(r.pnl) - y(0)) || 1); });
+    g.strokeStyle = C.fg; g.lineWidth = 1.5; g.beginPath();
+    rows.forEach((r, i) => { const x = L + i * bw + bw / 2; i ? g.lineTo(x, y(r.cum)) : g.moveTo(x, y(r.cum)); }); g.stroke();
+    g.fillStyle = C.muted; g.textAlign = 'center'; const every = Math.ceil(n / Math.max(1, Math.floor((W - L) / 70)));
+    rows.forEach((r, i) => { if (i % every === 0) g.fillText(String(r[labelKey]).slice(labelKey === 'period' && r.period.length === 10 ? 5 : 0), L + i * bw + bw / 2, H - 6); });
+  });
+}
+function summaryChips(sm) {
+  const chip = (k, v, col) => el('div', { class: 'chip' }, el('span', { text: k }), el('b', { class: 'mono', style: col ? `color:${col}` : '', text: v }));
+  return el('div', { class: 'chips' }, chip('Total P&L', '₹' + sgn(sm.pnl), sm.pnl >= 0 ? C.buyT : C.sellT), chip('Trades', fmtI(sm.trades)),
+    chip('Win rate', sm.win_rate + '%'), chip('Profit factor', sm.profit_factor ?? '—'), chip('Avg win / loss', `₹${fmtI(sm.avg_win)} / ₹${fmtI(sm.avg_loss)}`),
+    chip('Max drawdown', '₹' + sgn(sm.max_drawdown), C.sellT));
+}
+function simpleTable(headers, rows) {
+  const head = el('thead', {}, el('tr', {}, ...headers.map((h) => el('th', { text: h }))));
+  const body = el('tbody', {}, ...rows.map((r) => el('tr', {}, ...r.map((v) => el('td', { text: String(v) })))));
+  return el('div', { class: 'tw' }, el('table', {}, head, body));
+}
+function periodTable(rows) {
+  const th = (...h) => el('tr', {}, ...h.map((x) => el('th', { text: x })));
+  return el('div', { class: 'tw' }, el('table', {}, el('thead', {}, th('Period', 'Trades', 'Won', 'Lost', 'Win rate', 'Best ₹', 'Worst ₹', 'P&L ₹', 'Cumulative ₹')),
+    el('tbody', {}, ...rows.slice().reverse().map((r) => el('tr', {}, ...[r.period, r.trades, r.wins, r.losses, r.win_rate + '%', sgn(r.best), sgn(r.worst), sgn(r.pnl), sgn(r.cum)]
+      .map((v, i) => el('td', { text: String(v), style: i === 7 ? `color:${r.pnl >= 0 ? C.buyT : C.sellT}` : '' })))))));
+}
+const P = { mode: 'paper', per: 'daily' };
+for (const [id, key] of [['#pnlMode', 'mode'], ['#pnlPer', 'per']]) $(id).querySelectorAll('button').forEach((b) => b.onclick = () => {
+  P[key] = b.dataset.v; $(id).querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); loadPnl(); });
+async function loadPnl() {
+  if ($('#tab-pnl').hidden) return;
+  let r; try { r = await api('/api/pnl?mode=' + P.mode); } catch { return; }
+  const box = $('#pnlBody'); box.replaceChildren(summaryChips(r.summary));
+  periodChart(box, r[P.per], 'period'); box.append(periodTable(r[P.per]));
+}
+
+// ---------- backtest ----------
+let btPoll = null;
+async function loadBacktest() {
+  const [d, b] = await Promise.all([api('/api/backtest/days'), api('/api/backtest')]);
+  const rk = (S.status || {}).risk || {};
+  if (!$('#btRisk').value) $('#btRisk').value = rk.risk_per_trade || 2000;
+  if (!$('#btLoss').value) $('#btLoss').value = rk.max_daily_loss || 5000;
+  $('#btDays').replaceChildren(...(d.days.length ? [el('label', {}, el('input', { type: 'checkbox', id: 'btAll', onchange: (e) => $('#btDays').querySelectorAll('input[data-day]').forEach((x) => (x.checked = e.target.checked)) }), 'All days')]
+    .concat(d.days.slice().reverse().map((x) => el('label', {}, el('input', { type: 'checkbox', 'data-day': x.day }), `${x.day} · ${x.mb} MB`)))
+    : [el('span', { class: 'muted', text: 'No recorded days yet. Recording starts with the first live session after your Kite login.' })]));
+  if (!$('#btSetups').children.length) $('#btSetups').replaceChildren(...d.setups.map((s) => el('label', {}, el('input', { type: 'checkbox', 'data-setup': s, checked: '' }), s.replaceAll('_', ' ').toLowerCase())));
+  renderBt(b);
+}
+function renderBt(b) {
+  const st = b.status || {};
+  $('#btStatus').textContent = st.state === 'RUNNING' ? `Running… ${st.done}/${st.total} days${st.current ? ' (last ' + st.current + ')' : ''}` :
+    st.state === 'ERROR' ? 'Error: ' + st.error : st.state === 'DONE' ? 'Done.' : '';
+  $('#btRun').disabled = st.state === 'RUNNING';
+  if (st.state === 'RUNNING' && !btPoll) btPoll = setInterval(async () => { const x = await api('/api/backtest'); renderBt(x); if (x.status.state !== 'RUNNING') { clearInterval(btPoll); btPoll = null; } }, 2000);
+  const r = b.result, box = $('#btResult');
+  if (!r) { box.replaceChildren(); return; }
+  const p = r.params, th = (...h) => el('tr', {}, ...h.map((x) => el('th', { text: x })));
+  box.replaceChildren(el('span', { class: 'label', text: r.label }),
+    el('p', { class: 'muted small', text: `${p.days.length} day(s) ${p.days[0]} → ${p.days[p.days.length - 1]} · ${p.strategy_tf}m signals · risk ₹${fmtI(p.risk.risk_per_trade)}/trade · ${r.signals} signals · ${r.seconds}s${r.cancelled ? ' · CANCELLED (partial)' : ''}` }),
+    summaryChips(r.report.summary));
+  periodChart(box, r.report.daily, 'period');
+  const setupRows = r.setups.map((s) => [s.setup.replaceAll('_', ' ').toLowerCase(), s.trades, s.win_rate + '%', s.avg_r ?? '—', s.profit_factor ?? '—', sgn(s.pnl)]);
+  const tradeRows = r.trades.slice().reverse().map((t) => [t.day, t.sym, t.setup.replaceAll('_', ' ').toLowerCase(), t.side, t.units, fmt(t.entry), fmt(t.stop0), fmt(t.exit_px), (t.exit_reason || '').toLowerCase(), sgn(t.pnl)]);
+  box.append(el('h2', { text: 'By setup', style: 'margin:8px 0 6px' }), simpleTable(['Setup', 'Trades', 'Win rate', 'Avg R', 'Profit factor', 'P&L ₹'], setupRows));
+  box.append(el('h2', { text: 'Daily', style: 'margin:12px 0 6px' }), periodTable(r.report.daily));
+  box.append(el('h2', { text: 'Trades', style: 'margin:12px 0 6px' }), simpleTable(['Day', 'Instrument', 'Setup', 'Side', 'Units', 'Entry', 'Stop', 'Exit', 'Reason', 'P&L ₹'], tradeRows));
+}
+$('#btRun').onclick = async () => {
+  const days = [...$('#btDays').querySelectorAll('input[data-day]:checked')].map((x) => x.dataset.day);
+  const setups = [...$('#btSetups').querySelectorAll('input[data-setup]:checked')].map((x) => x.dataset.setup);
+  if (!days.length) return toast('Pick at least one recorded day');
+  if (!setups.length) return toast('Pick at least one setup');
+  try {
+    await api('/api/backtest', { method: 'POST', body: JSON.stringify({ days, setups, strategy_tf: +$('#btTf').value,
+      risk: { risk_per_trade: +$('#btRisk').value, max_daily_loss: +$('#btLoss').value } }) });
+    renderBt(await api('/api/backtest'));
+  } catch (e) { toast(e.message); }
+};
+$('#btCancel').onclick = () => api('/api/backtest/cancel', { method: 'POST' });

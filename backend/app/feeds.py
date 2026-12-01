@@ -71,34 +71,23 @@ class ReplayFeed:
     def clock(self):
         return self.now
 
-    def _rows(self):
-        import pyarrow.parquet as pq
-        files = sorted((self.root / self.day).glob("*.parquet"))
-        rows = []
-        for f in files:
-            rows.extend(pq.read_table(f).to_pylist())
-        rows.sort(key=lambda r: r["ts"])
-        return rows
-
     def _run(self):
-        rows = self._rows()
-        if not rows:
-            self.on_status("ERROR", f"no recorded ticks for {self.day}")
-            return
-        self.on_status("REPLAY", f"{self.day} at {self.speed:g}×, {len(rows):,} ticks")
-        t0 = datetime.fromisoformat(rows[0]["ts"])
-        w0 = time.time()
-        for r in rows:
+        from .backtest import iter_ticks
+        self.on_status("REPLAY", f"{self.day} at {self.speed:g}×")
+        t0 = w0 = None
+        n = 0
+        for t in iter_ticks(str(self.root.parent), self.day):
             if self._stop:
                 return
-            ts = datetime.fromisoformat(r["ts"])
-            wait = (ts - t0).total_seconds() / self.speed - (time.time() - w0)
+            if t0 is None:
+                t0, w0 = t.ts, time.time()
+            wait = (t.ts - t0).total_seconds() / self.speed - (time.time() - w0)
             if wait > 0:
                 time.sleep(min(wait, 2))
-            self.now = ts
-            self.cb([Tick(int(r["token"]), ts, r["ltp"], r["vol"], [tuple(x) for x in r["bids"]], [tuple(x) for x in r["asks"]],
-                          r["tbq"], r["tsq"], r["oi"], r["lq"])])
-        self.on_status("REPLAY_DONE", self.day)
+            self.now = t.ts
+            self.cb([t])
+            n += 1
+        self.on_status("REPLAY_DONE" if n else "ERROR", f"{self.day}: {n:,} ticks" if n else f"no recorded ticks for {self.day}")
 
     def start(self):
         threading.Thread(target=self._run, daemon=True, name="replay").start()

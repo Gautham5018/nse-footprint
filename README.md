@@ -10,13 +10,16 @@ Private web app for NIFTY / BANKNIFTY futures and top F&O stocks on Kite Connect
 - **Execution**: Paper by default. Switch to Live any time (needs today's Kite login + `GO LIVE`). Manual (Take/Skip each signal, or Buy/Sell with a stop in rows) or Auto-trade.
 - **Exits**: T1 = 1.5R books half (when size allows) and moves the stop to breakeven; T2 = 3R; square-off 15:15. Live positions get an exchange-side stop-limit (SL) order right after the fill.
 - **Risk**: ₹ risk per trade sets size from the stop distance (never forced up to one lot), daily loss limit, max open positions, max trades/day, loss-streak lockout, 09:20–14:45 entry window, kill switch (flatten all, paper, entries blocked for the day).
-- **Journal**: every paper and live trade, win rate and average R per setup — this is how the setups earn trust before live use.
+- **Alerts**: sound + browser notification on every new signal (toggle "Alerts").
+- **P&L**: daily / weekly / monthly totals, cumulative curve, win rate, profit factor, max drawdown — Paper, Live or All. Gross, before charges.
+- **Journal**: every paper and live trade, win rate, average R and profit factor per setup — this is how the setups earn trust before live use.
+- **Backtest**: replays recorded days through the same engine (setups, risk limits, paper fills, Auto-trade on). Pick days, setups, signal timeframe, risk per trade and daily loss limit. Results are labelled RECORDED-TICK BACKTEST.
 - **Recorder**: every tick (with depth) saved to Parquet; replay any recorded day with `FP_FEED=replay FP_REPLAY_DATE=YYYY-MM-DD`.
 
 ## Data honesty
 Kite streams snapshots (LTP, cumulative volume, 5-level depth), not a trade-by-trade tape with aggressor flags.
 Buy/sell side is **estimated per tick** (price at/above the previous best ask = buy, at/below the previous best bid = sell, else tick rule).
-The setups have **no historical backtest yet** because Kite has no historical ticks or depth; hit rates build up from recorded sessions and the paper journal.
+Kite has no historical ticks or depth, so backtests run only on days this app has recorded (from the first live session onward); the list grows each trading day.
 `FP_FEED=sim` runs synthetic ticks for testing the screen only; the UI shows a SIMULATED banner.
 
 ## Daily use

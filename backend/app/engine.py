@@ -211,7 +211,7 @@ class Engine:
             self.store.set_signal_status(sid, "BLOCKED:NO_KITE_SESSION")
             return False, "Live mode needs today's Kite session."
         pid = self.store.add_position(day=today(), sym=st.inst.name, setup=sig.setup, side=sig.side, mode=mode, lots=d.lots,
-                                      units=d.units, open_units=d.units, entry=0.0, stop=sig.stop, t1=sig.t1, t2=sig.t2,
+                                      units=d.units, open_units=d.units, entry=0.0, stop=sig.stop, stop0=sig.stop, t1=sig.t1, t2=sig.t2,
                                       status="PENDING", opened=now.isoformat(), signal_id=sid)
         self.store.set_signal_status(sid, "TAKEN")
         side = "BUY" if sig.side == "LONG" else "SELL"

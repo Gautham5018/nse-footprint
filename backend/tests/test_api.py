@@ -42,3 +42,17 @@ def test_websocket_rejects_without_cookie(tmp_path):
     with pytest.raises(WebSocketDisconnect):
         with c.websocket_connect("/ws?sym=NIFTY%20FUT&tf=3") as ws:
             ws.receive_json()
+
+
+def test_pnl_and_backtest_endpoints(tmp_path):
+    c, e = client(tmp_path)
+    c.post("/api/login", json={"username": "gautham", "password": "secret"})
+    pid = e.store.add_position(day="2026-12-02", sym="NIFTY FUT", setup="ABSORPTION", side="LONG", mode="paper", lots=1,
+                               units=65, entry=100.0, stop=95.0, stop0=95.0, t1=107.5, t2=115.0, status="CLOSED", pnl=650.0,
+                               closed="2026-12-02T10:00:00")
+    r = c.get("/api/pnl?mode=paper").json()
+    assert r["summary"]["pnl"] == 650.0 and r["daily"][0]["period"] == "2026-12-02" and r["monthly"][0]["period"] == "2026-12"
+    assert c.get("/api/pnl?mode=live").json()["summary"]["trades"] == 0
+    assert c.get("/api/backtest/days").json()["days"] == []
+    assert c.post("/api/backtest", json={"days": ["2026-12-01"]}).status_code == 409
+    assert c.get("/api/backtest").json()["status"]["state"] == "IDLE"

@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS signals(id INTEGER PRIMARY KEY, ts TEXT, day TEXT, sy
 CREATE TABLE IF NOT EXISTS positions(id INTEGER PRIMARY KEY, day TEXT, sym TEXT, setup TEXT, side TEXT, mode TEXT,
   lots INT, units INT, entry REAL, stop REAL, t1 REAL, t2 REAL, status TEXT, opened TEXT, closed TEXT,
   exit_px REAL, exit_reason TEXT, pnl REAL, signal_id INT, t1_done INT DEFAULT 0, sl_order TEXT, entry_order TEXT,
-  realised REAL DEFAULT 0, open_units INT, mfe REAL DEFAULT 0, mae REAL DEFAULT 0);
+  realised REAL DEFAULT 0, open_units INT, mfe REAL DEFAULT 0, mae REAL DEFAULT 0, stop0 REAL);
 CREATE TABLE IF NOT EXISTS bars(sym TEXT, tf INT, t TEXT, data TEXT, PRIMARY KEY(sym, tf, t));
 CREATE INDEX IF NOT EXISTS ix_pos_day ON positions(day);
 CREATE INDEX IF NOT EXISTS ix_sig_day ON signals(day);
@@ -35,6 +35,9 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(positions)")}
+        if "stop0" not in cols:                       # migration for databases created before stop0 existed
+            self.db.execute("ALTER TABLE positions ADD COLUMN stop0 REAL")
         self.lock = threading.RLock()
 
     def x(self, sql, args=()):
@@ -93,6 +96,14 @@ class Store:
 
     def open_positions(self):
         return [dict(r) for r in self.x("SELECT * FROM positions WHERE status IN ('PENDING','OPEN','EXITING')").fetchall()]
+
+    def closed_positions(self, mode=None, since=None):
+        q, a = "SELECT * FROM positions WHERE status='CLOSED'", []
+        if mode:
+            q += " AND mode=?"; a.append(mode)
+        if since:
+            q += " AND day>=?"; a.append(since)
+        return [dict(r) for r in self.x(q + " ORDER BY id", tuple(a)).fetchall()]
 
     def positions(self, day=None, n=500):
         q = "SELECT * FROM positions" + (" WHERE day=?" if day else "") + " ORDER BY id DESC LIMIT ?"

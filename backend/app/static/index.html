@@ -31,6 +31,7 @@
       <button id="mPaper" class="on">Paper</button><button id="mLive">Live</button>
     </div>
     <label class="switch"><input type="checkbox" id="auto"><span>Auto-trade signals</span></label>
+    <label class="switch"><input type="checkbox" id="alerts"><span>Alerts</span></label>
     <div class="ltp"><span id="ltp" class="mono">—</span><span id="ltpTime" class="muted small mono"></span></div>
   </header>
 
@@ -90,11 +91,36 @@
 
   <section class="card bottom">
     <div class="tabs" role="tablist">
-      <button role="tab" aria-selected="true" data-tab="journal">Journal</button>
+      <button role="tab" aria-selected="true" data-tab="pnl">P&amp;L</button>
+      <button role="tab" aria-selected="false" data-tab="journal">Journal</button>
+      <button role="tab" aria-selected="false" data-tab="backtest">Backtest</button>
       <button role="tab" aria-selected="false" data-tab="events">Events</button>
       <button role="tab" aria-selected="false" data-tab="rules">Setups</button>
     </div>
-    <div id="tab-journal" class="tabpane"></div>
+    <div id="tab-pnl" class="tabpane">
+      <div class="controls">
+        <div class="seg small" role="group" aria-label="Mode" id="pnlMode"><button data-v="paper" class="on">Paper</button><button data-v="live">Live</button><button data-v="all">All</button></div>
+        <div class="seg small" role="group" aria-label="Period" id="pnlPer"><button data-v="daily" class="on">Daily</button><button data-v="weekly">Weekly</button><button data-v="monthly">Monthly</button></div>
+        <span class="muted small">Gross P&amp;L, before brokerage, STT, exchange charges and GST.</span>
+      </div>
+      <div id="pnlBody"></div>
+    </div>
+    <div id="tab-journal" class="tabpane" hidden></div>
+    <div id="tab-backtest" class="tabpane" hidden>
+      <p class="muted small" style="margin:0 0 10px">Replays ticks this app recorded through the same setups, risk limits and paper fills (Auto-trade on). Kite has no historical tick or depth data, so only recorded days can be tested; the list grows every trading day.</p>
+      <div class="bt-form">
+        <fieldset><legend>Recorded days</legend><div id="btDays" class="checks"></div></fieldset>
+        <fieldset><legend>Setups</legend><div id="btSetups" class="checks"></div></fieldset>
+        <fieldset><legend>Settings</legend>
+          <label class="field small">Signal timeframe <select id="btTf"><option value="1">1m</option><option value="3" selected>3m</option><option value="5">5m</option><option value="15">15m</option></select></label>
+          <label class="field small">Risk / trade ₹ <input id="btRisk" type="number" min="100" step="100"></label>
+          <label class="field small">Daily loss limit ₹ <input id="btLoss" type="number" min="100" step="100"></label>
+          <div class="row2"><button class="btn primary" id="btRun">Run backtest</button><button class="btn" id="btCancel">Cancel</button></div>
+          <p class="small" id="btStatus" role="status"></p>
+        </fieldset>
+      </div>
+      <div id="btResult"></div>
+    </div>
     <div id="tab-events" class="tabpane" hidden></div>
     <div id="tab-rules" class="tabpane" hidden>
       <div class="rules">

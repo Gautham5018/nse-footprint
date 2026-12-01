@@ -13,6 +13,8 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSoc
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
+from .backtest import BacktestJob, recorded_days
+from .reports import pnl_report, setup_stats
 from .store import today
 
 STATIC = Path(__file__).parent / "static"
@@ -53,6 +55,13 @@ class AutoReq(BaseModel):
     on: bool
 
 
+class BacktestReq(BaseModel):
+    days: list[str]
+    setups: list[str] | None = None
+    strategy_tf: int | None = None
+    risk: dict | None = None
+
+
 class OrderReq(BaseModel):
     sym: str
     side: str
@@ -70,6 +79,7 @@ def build_app(engine, settings, on_startup=None) -> FastAPI:
 
     app = FastAPI(title="nse-footprint", docs_url=None, redoc_url=None, lifespan=lifespan)
     auth_on = bool(settings.app_password_hash)
+    bt = BacktestJob(engine.store, settings)
 
     def authed(req_cookie):
         return (not auth_on) or check_cookie(settings.session_secret, req_cookie)
@@ -187,22 +197,42 @@ def build_app(engine, settings, on_startup=None) -> FastAPI:
         return {"ok": True}
 
     @app.get("/api/journal")
-    def journal(request: Request, days: int = 30):
+    def journal(request: Request):
         guard(request)
-        pos = [p for p in engine.store.positions(n=2000) if p["status"] == "CLOSED"]
-        by = {}
-        for p in pos:
-            k = (p["setup"], p["mode"])
-            g = by.setdefault(k, {"setup": p["setup"], "mode": p["mode"], "trades": 0, "wins": 0, "pnl": 0.0, "r": []})
-            g["trades"] += 1
-            g["wins"] += 1 if (p["pnl"] or 0) > 0 else 0
-            g["pnl"] += p["pnl"] or 0
-            risk = abs(p["entry"] - p["stop"]) * (p["units"] or 1) if p["entry"] else 0
-            if risk:
-                g["r"].append((p["pnl"] or 0) / risk)
-        stats = [{**g, "pnl": round(g["pnl"], 2), "win_rate": round(g["wins"] / g["trades"] * 100, 1),
-                  "avg_r": round(sum(g["r"]) / len(g["r"]), 2) if g["r"] else None, "r": None} for g in by.values()]
-        return {"trades": pos[:300], "stats": stats, "events": engine.store.events(60), "today": today()}
+        pos = engine.store.closed_positions()
+        return {"trades": list(reversed(pos))[:300], "stats": setup_stats(pos), "events": engine.store.events(60), "today": today()}
+
+    @app.get("/api/pnl")
+    def pnl(request: Request, mode: str = "paper"):
+        """Daily / weekly / monthly P&L (gross, before charges) for paper or live trades."""
+        guard(request)
+        if mode not in ("paper", "live", "all"):
+            raise HTTPException(400, "mode must be paper, live or all")
+        return pnl_report(engine.store.closed_positions(None if mode == "all" else mode)) | {"mode": mode}
+
+    @app.get("/api/backtest/days")
+    def bt_days(request: Request):
+        guard(request)
+        return {"days": recorded_days(settings.data_dir), "setups": list(settings.enabled_setups)}
+
+    @app.post("/api/backtest")
+    def bt_start(body: BacktestReq, request: Request):
+        guard(request)
+        ok, msg = bt.start(body.days, body.setups, body.risk, body.strategy_tf)
+        if not ok:
+            raise HTTPException(409, msg)
+        return {"ok": True}
+
+    @app.post("/api/backtest/cancel")
+    def bt_cancel(request: Request):
+        guard(request)
+        bt.cancel()
+        return {"ok": True}
+
+    @app.get("/api/backtest")
+    def bt_get(request: Request):
+        guard(request)
+        return {"status": engine.store.get("backtest_status", {"state": "IDLE"}), "result": engine.store.get("backtest_result")}
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
