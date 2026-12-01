@@ -127,6 +127,11 @@ class Engine:
                     self.rec.add({"token": t.token, "ts": t.ts.isoformat(), "ltp": t.ltp, "vol": t.volume, "oi": t.oi,
                                   "tbq": t.total_buy_qty, "tsq": t.total_sell_qty, "lq": t.last_qty,
                                   "bids": [list(x) for x in t.bids], "asks": [list(x) for x in t.asks]})
+                lt = t.ts.astimezone(IST)
+                if (lt.hour, lt.minute) < (9, 15) or (lt.hour, lt.minute) >= (15, 30):
+                    # pre-open auction / post-close: keep as baseline only, so auction volume is never booked as a trade
+                    st.cls.prev, st.depth.prev, st.last = t, t, t
+                    continue
                 tr = st.cls.on_tick(t)
                 refills = st.depth.on_tick(t, tr)
                 st.last = t

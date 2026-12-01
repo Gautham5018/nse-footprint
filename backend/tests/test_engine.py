@@ -130,3 +130,12 @@ def test_square_off(tmp_path):
     clock.t = datetime(2026, 12, 2, 15, 15, 1, tzinfo=IST)
     e.housekeeping()
     assert e.store.positions()[0]["exit_reason"] == "SQUARE_OFF"
+
+
+def test_preopen_volume_is_not_booked_as_a_trade(tmp_path):
+    e, clock = mk(tmp_path)
+    e.on_ticks([tick(D0 - timedelta(minutes=10), 24150.0, 0)])
+    e.on_ticks([tick(D0 - timedelta(minutes=7), 24180.0, 250_000)])     # pre-open auction volume
+    e.on_ticks([tick(D0 + timedelta(seconds=2), 24182.0, 250_100)])
+    b = e.by_name["NIFTY FUT"].builders[3].live
+    assert b.volume == 100 and b.open == 24182.0
