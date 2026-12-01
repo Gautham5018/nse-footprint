@@ -31,7 +31,7 @@ def test_setup_stats_avg_r_uses_original_stop():
 
 def _record_sim_day(tmp_path, minutes=150):
     """Write a SIMULATED session in the recorder's format so the backtester has input (tests only)."""
-    from app.main import sim_instruments
+    from app.feeds import sim_instruments
     insts = sim_instruments()
     f = SimFeed(insts, lambda t: None, lambda *a: None)
     rec = TickRecorder(str(tmp_path / "ticks"), every=10**9)

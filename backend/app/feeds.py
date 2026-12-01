@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .config import IST
 from .flow import Tick
+from .instruments import Inst
 
 log = logging.getLogger("feeds")
 
@@ -182,3 +183,11 @@ def nta_token(url: str) -> str | None:
     if v.get("valid_for") == datetime.now(IST).date().isoformat():
         return v.get("access_token")
     return None
+
+
+def sim_instruments():
+    """SIMULATED instruments for FEED=sim and tests (exchange SIM, not real contract specs)."""
+    return [Inst("NIFTY FUT", 900001, "SIM", "NIFTY-SIM", "FUT", 50, 0.1, 5.0),
+            Inst("BANKNIFTY FUT", 900002, "SIM", "BANKNIFTY-SIM", "FUT", 30, 0.2, 10.0),
+            Inst("RELIANCE", 900003, "SIM", "RELIANCE-SIM", "EQ", 1, 0.1, 0.5),
+            Inst("HDFCBANK", 900004, "SIM", "HDFCBANK-SIM", "EQ", 1, 0.1, 0.5)]

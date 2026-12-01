@@ -11,19 +11,12 @@ from pathlib import Path
 from .api import build_app
 from .config import IST, settings
 from .engine import Engine
-from .feeds import KiteFeed, ReplayFeed, SimFeed, nta_token
+from .feeds import KiteFeed, ReplayFeed, SimFeed, nta_token, sim_instruments
 from .instruments import Inst, resolve
 from .store import Store, TickRecorder
 
 log = logging.getLogger("main")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-
-
-def sim_instruments():
-    return [Inst("NIFTY FUT", 900001, "SIM", "NIFTY-SIM", "FUT", 50, 0.1, 5.0),
-            Inst("BANKNIFTY FUT", 900002, "SIM", "BANKNIFTY-SIM", "FUT", 30, 0.2, 10.0),
-            Inst("RELIANCE", 900003, "SIM", "RELIANCE-SIM", "EQ", 1, 0.1, 0.5),
-            Inst("HDFCBANK", 900004, "SIM", "HDFCBANK-SIM", "EQ", 1, 0.1, 0.5)]
 
 
 class Supervisor:
