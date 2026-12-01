@@ -1,0 +1,14 @@
+# Runs on the nse-trading-agent-01 Lightsail host next to the trading agent (project "nta").
+# Joins the agent's network so the agent's Caddy can proxy footprint.<APP_DOMAIN> and so this app can read
+# today's Kite login (read-only SELECT on the agent's kv table) — one daily login for both apps.
+services:
+  footprint:
+    build: ../backend
+    env_file: .env
+    volumes: [fpdata:/data]
+    mem_limit: 384m
+    restart: unless-stopped
+    networks: [nta]
+volumes: { fpdata: {} }
+networks:
+  nta: { external: true, name: nta_default }

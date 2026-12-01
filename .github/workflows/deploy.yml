@@ -1,0 +1,39 @@
+# main -> tests (GitHub-hosted) -> deploy on nse-trading-agent-01 via its self-hosted runner (label: footprint).
+# No inbound SSH, no cloud keys or Kite secrets in GitHub: the host env is derived from the trading agent's env.
+name: deploy
+on:
+  push: { branches: [main] }
+  workflow_dispatch: {}
+concurrency: { group: deploy, cancel-in-progress: false }
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt && pytest -q
+  deploy:
+    needs: test
+    runs-on: [self-hosted, footprint]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: write env
+        run: bash deploy/write_env.sh
+      - name: release
+        run: |
+          REL=$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}
+          mkdir -p /opt/footprint/releases/$REL
+          rsync -a --delete --exclude .git ./ /opt/footprint/releases/$REL/
+          bash /opt/footprint/releases/$REL/deploy/remote_deploy.sh "$REL"
+      - name: verify public HTTPS
+        run: |
+          D=$(grep ^APP_DOMAIN= /opt/footprint/deploy/.env | cut -d= -f2)
+          for i in $(seq 1 20); do
+            if curl -fsS --max-time 10 "https://footprint.$D/health"; then echo " OK https://footprint.$D"; exit 0; fi
+            sleep 15
+          done
+          echo "::warning::https://footprint.$D not reachable yet — merge the Caddy route PR in nse-trading-agent"; exit 0

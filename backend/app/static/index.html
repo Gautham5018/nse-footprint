@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OrderFlow — Footprint</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="login" class="login" hidden>
+  <form id="loginForm" class="card login-card">
+    <div class="brand"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4C9AFF" stroke-width="2" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg><b>OrderFlow</b></div>
+    <label>Username <input name="username" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn primary" type="submit">Sign in</button>
+    <p id="loginErr" class="err" role="alert"></p>
+  </form>
+</div>
+
+<div id="app" class="app" hidden>
+  <header class="topbar">
+    <div class="brand"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4C9AFF" stroke-width="2" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg><b>OrderFlow</b></div>
+    <label class="field">Instrument <select id="sym" aria-label="Instrument"></select></label>
+    <div class="seg" role="group" aria-label="Timeframe" id="tfs"></div>
+    <span class="muted small" id="rowInfo"></span>
+    <div class="grow"></div>
+    <span id="feed" class="pill">connecting…</span>
+    <div class="seg mode" role="group" aria-label="Execution mode">
+      <button id="mPaper" class="on">Paper</button><button id="mLive">Live</button>
+    </div>
+    <label class="switch"><input type="checkbox" id="auto"><span>Auto-trade signals</span></label>
+    <div class="ltp"><span id="ltp" class="mono">—</span><span id="ltpTime" class="muted small mono"></span></div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <div class="main">
+    <section class="chart card" aria-label="Footprint chart">
+      <div class="chart-head">
+        <h2>Footprint <span class="muted small">sell × buy volume per row · side estimated from ticks</span></h2>
+        <div class="legend small">
+          <span><i style="background:#1F4E8C"></i>Buy imbalance</span>
+          <span><i style="background:#8A4316"></i>Sell imbalance</span>
+          <span><i class="outline"></i>POC</span>
+          <span><i style="background:#3A2E5C"></i>Signal zone</span>
+          <span><i class="dot"></i>Depth refill</span>
+        </div>
+        <div class="seg small" role="group" aria-label="Zoom">
+          <button id="zOut" aria-label="Zoom out">−</button><button id="zFit" aria-label="Follow price">Follow</button><button id="zIn" aria-label="Zoom in">+</button>
+        </div>
+      </div>
+      <div class="canvas-wrap" id="cw"><canvas id="fp"></canvas><div id="tip" class="tip" hidden></div></div>
+    </section>
+
+    <aside class="side">
+      <section class="card" aria-label="Signals">
+        <div class="row-between"><h2>Signals</h2><span class="muted small" id="sigCount"></span></div>
+        <div id="signals" class="list"></div>
+      </section>
+
+      <section class="card" aria-label="Order entry">
+        <h2>Order <span id="modeTag" class="tag paper">PAPER</span></h2>
+        <div class="order">
+          <label class="field small">Stop <input id="stopRows" type="number" min="1" max="30" value="6" aria-label="Stop in rows"> rows</label>
+          <span class="muted small" id="stopPts"></span>
+        </div>
+        <div class="row2">
+          <button class="btn buy" id="buyBtn">Buy</button>
+          <button class="btn sell" id="sellBtn">Sell</button>
+        </div>
+        <p class="muted small" id="sizeNote"></p>
+      </section>
+
+      <section class="card" aria-label="Positions">
+        <div class="row-between"><h2>Positions</h2><span id="pnl" class="mono"></span></div>
+        <div id="positions" class="list"></div>
+        <button class="btn kill" id="killBtn">Kill switch · flatten all</button>
+      </section>
+
+      <section class="card" aria-label="Market depth">
+        <div class="row-between"><h2>Depth</h2><span class="muted small">5 levels</span></div>
+        <div id="depth"></div>
+        <div class="press"><div class="row-between small"><span>Buy qty <b id="tbq" class="mono buyc"></b></span><span>Sell qty <b id="tsq" class="mono sellc"></b></span></div>
+          <div class="bar2"><div id="tbqBar"></div></div></div>
+      </section>
+    </aside>
+  </div>
+
+  <section class="card bottom">
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-tab="journal">Journal</button>
+      <button role="tab" aria-selected="false" data-tab="events">Events</button>
+      <button role="tab" aria-selected="false" data-tab="rules">Setups</button>
+    </div>
+    <div id="tab-journal" class="tabpane"></div>
+    <div id="tab-events" class="tabpane" hidden></div>
+    <div id="tab-rules" class="tabpane" hidden>
+      <div class="rules">
+        <div><b>Absorption</b><p>Heavy aggressive selling (buying) into the low (high) of the last 3 bars, the level holds, the bid (ask) refills, and the next bar flips delta. Stop one row beyond the level.</p></div>
+        <div><b>Stacked imbalance</b><p>3+ consecutive diagonal imbalance rows (≥3:1) in one bar with delta in the same direction. Stop beyond the stack.</p></div>
+        <div><b>Delta divergence</b><p>New low (high) versus the last 10 bars while cumulative delta is higher (lower) than at the prior extreme; confirmed by the next bar.</p></div>
+        <div><b>Exhaustion</b><p>After 3 bars one way, the extreme row trades very little volume (≤15% of the bar's average row) and delta flips next bar.</p></div>
+        <div><b>Initiative breakout</b><p>Close through the 15-minute opening range with delta ≥2× and volume ≥1.5× the 20-bar average.</p></div>
+        <div><b>Exits</b><p>T1 at 1.5R books half (if size allows) and moves the stop to breakeven; T2 at 3R. Square-off 15:15. Live: exchange-side stop-limit order protects every position.</p></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<dialog id="liveDlg" class="dlg">
+  <form method="dialog" id="liveForm">
+    <h2>Switch to LIVE trading</h2>
+    <p>Orders will go to your Zerodha account through Kite. Signals you take, and every signal while Auto-trade is on, will place real orders with real money.</p>
+    <ul id="riskList" class="small"></ul>
+    <label class="field">Type <b class="mono">GO LIVE</b> to confirm <input id="liveConfirm" autocomplete="off"></label>
+    <p id="liveErr" class="err" role="alert"></p>
+    <div class="row2"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn danger" id="liveGo" value="go">Go live</button></div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
