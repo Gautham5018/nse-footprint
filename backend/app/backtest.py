@@ -34,13 +34,21 @@ def recorded_days(data_dir: str) -> list[dict]:
     return out
 
 
+def fix_ts(ts: datetime) -> datetime:
+    """Ticks recorded before 2026-12-02 ~10:45 IST carry the UTC clock labelled +05:30. NSE has no trading between
+    03:00 and 08:00 IST, so a stamp in that window is such a record: shift it by 5h30m."""
+    if 3 <= ts.hour < 8:
+        return ts + timedelta(hours=5, minutes=30)
+    return ts
+
+
 def iter_ticks(data_dir: str, day: str):
     import pyarrow.parquet as pq
     for f in sorted((Path(data_dir) / "ticks" / day).glob("*.parquet")):
         rows = pq.read_table(f).to_pylist()
         rows.sort(key=lambda r: r["ts"])
         for r in rows:
-            yield Tick(int(r["token"]), datetime.fromisoformat(r["ts"]), r["ltp"], r["vol"],
+            yield Tick(int(r["token"]), fix_ts(datetime.fromisoformat(r["ts"])), r["ltp"], r["vol"],
                        [tuple(x) for x in r["bids"]], [tuple(x) for x in r["asks"]], r["tbq"], r["tsq"], r["oi"], r["lq"])
 
 

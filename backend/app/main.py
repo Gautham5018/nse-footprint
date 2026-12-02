@@ -96,6 +96,10 @@ class Supervisor:
             (Path(settings.data_dir) / f"instruments-{today.isoformat()}.json").write_text(json.dumps([i.to_dict() for i in insts]))
             self.e.set_instruments(insts)
             self.e.attach_live(kite)
+            self.status("WARMING_UP", "rebuilding today's bars from recorded ticks")
+            from .backtest import iter_ticks
+            n = self.e.warmup(iter_ticks(settings.data_dir, today.isoformat()))
+            log.info("warm-up replayed %d recorded ticks", n)
             self.e.token_ok = True
             self.feed = KiteFeed(settings.kite_api_key, tok, [i.token for i in insts], self.e.on_ticks, self.status)
             self.feed.start()

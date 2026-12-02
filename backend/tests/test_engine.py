@@ -139,3 +139,43 @@ def test_preopen_volume_is_not_booked_as_a_trade(tmp_path):
     e.on_ticks([tick(D0 + timedelta(seconds=2), 24182.0, 250_100)])
     b = e.by_name["NIFTY FUT"].builders[3].live
     assert b.volume == 100 and b.open == 24182.0
+
+
+def test_kite_naive_timestamp_is_local_clock_converted_to_ist(monkeypatch):
+    import os, time
+    from datetime import datetime as dt
+    from app.feeds import parse_kite
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        t = parse_kite({"instrument_token": 1, "last_price": 100.0, "volume_traded": 5,
+                        "exchange_timestamp": dt(2026, 12, 2, 5, 5, 45)})        # what kiteconnect yields in a UTC container
+        assert (t.ts.hour, t.ts.minute) == (10, 35) and t.ts.utcoffset() == timedelta(hours=5, minutes=30)
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()
+
+
+def test_old_mislabelled_records_are_repaired():
+    from app.backtest import fix_ts
+    bad = datetime(2026, 12, 2, 5, 5, 45, tzinfo=IST)
+    assert fix_ts(bad) == datetime(2026, 12, 2, 10, 35, 45, tzinfo=IST)
+    good = datetime(2026, 12, 2, 10, 35, 45, tzinfo=IST)
+    assert fix_ts(good) == good
+
+
+def test_warmup_rebuilds_bars_without_signals_or_orders(tmp_path):
+    e, clock = mk(tmp_path)
+    e.set_auto(True)
+    from app.strategies import SETUPS
+    fired = Signal("STACKED_IMBALANCE", "LONG", 24200, 24180, 24230, 24260, "t", "unit-test signal")
+    SETUPS["STACKED_IMBALANCE"], orig = (lambda bars, cfg: fired), SETUPS["STACKED_IMBALANCE"]
+    try:
+        ticks = [tick(D0 + timedelta(seconds=20 * k), 24200.0 + (k % 3), 1000 + 10 * k) for k in range(60)]   # 20 minutes
+        n = e.warmup(iter(ticks))
+    finally:
+        SETUPS["STACKED_IMBALANCE"] = orig
+    assert n == 60
+    assert len(e.by_name["NIFTY FUT"].builders[3].closed_bars()) >= 5
+    assert e.store.signals() == [] and e.store.positions() == []
+    assert not e.warming and e.clock is clock

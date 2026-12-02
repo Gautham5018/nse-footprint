@@ -21,8 +21,10 @@ log = logging.getLogger("feeds")
 
 
 def _ts(x):
+    """Kite's ticker builds timestamps with datetime.fromtimestamp(), i.e. NAIVE in the process's local clock
+    (UTC in the container). astimezone() interprets a naive value as local time, so this is correct for any TZ."""
     if isinstance(x, datetime):
-        return x if x.tzinfo else x.replace(tzinfo=IST)
+        return x.astimezone(IST)
     return datetime.now(IST)
 
 

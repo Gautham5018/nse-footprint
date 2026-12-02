@@ -58,6 +58,7 @@ class Engine:
         self.exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="broker")
         self.version = 0
         self.feed_status = {"state": "STARTING", "note": "", "feed": settings.feed}
+        self.warming = False
         self.token_ok = False
         self.stop_breach: dict[int, float] = {}
         self.last_live_poll = 0.0
@@ -123,7 +124,7 @@ class Engine:
                     continue
                 if t.bids or t.asks:
                     st.has_depth = True
-                if self.rec:
+                if self.rec and not self.warming:
                     self.rec.add({"token": t.token, "ts": t.ts.isoformat(), "ltp": t.ltp, "vol": t.volume, "oi": t.oi,
                                   "tbq": t.total_buy_qty, "tsq": t.total_sell_qty, "lq": t.last_qty,
                                   "bids": [list(x) for x in t.bids], "asks": [list(x) for x in t.asks]})
@@ -147,7 +148,7 @@ class Engine:
     def _on_close(self, st: InstState, tf: int, bar: Bar):
         self.store.save_bar(st.inst.name, tf, bar.to_dict(self.s.flow.imbalance_ratio, self.s.flow.imbalance_min_vol))
         self.version += 1
-        if tf != self.s.strategy_tf:
+        if tf != self.s.strategy_tf or self.warming:
             return
         # expire stale manual signals for this instrument
         for sg in self.store.signals(day=today(), n=50):
@@ -254,7 +255,7 @@ class Engine:
 
     # ---------- exits ----------
     def _manage_positions(self, st: InstState):
-        if not st.last:
+        if not st.last or self.warming:
             return
         px = st.last.ltp
         for p in self.store.open_positions():
@@ -390,6 +391,26 @@ class Engine:
         self.store.event("RESUMED")
 
     # ---------- housekeeping (every second) ----------
+    def warmup(self, ticks) -> int:
+        """Rebuild today's bars from recorded ticks on (re)start. No signals, no orders, nothing re-recorded."""
+        with self.lock:
+            real, self.warming = self.clock, True
+            for st in self.insts.values():
+                for tf in st.builders:
+                    st.builders[tf].bars, st.builders[tf].cvd, st.builders[tf].session_day = [], 0, None
+            box = {"t": real()}
+            self.clock = lambda: box["t"]
+            n = 0
+            try:
+                for t in ticks:
+                    box["t"] = t.ts
+                    self.on_ticks([t])
+                    n += 1
+            finally:
+                self.clock, self.warming = real, False
+                self.version += 1
+            return n
+
     def housekeeping(self):
         now = self.clock()
         with self.lock:
