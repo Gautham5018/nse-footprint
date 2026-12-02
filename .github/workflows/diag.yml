@@ -1,0 +1,41 @@
+# Read-only diagnostics on the host. Lives on branch `diag`; run with workflow_dispatch (ref=diag). Never restarts anything.
+name: diag
+on: { workflow_dispatch: {} }
+permissions: { contents: read }
+jobs:
+  diag:
+    runs-on: [self-hosted, footprint]
+    timeout-minutes: 5
+    steps:
+      - name: containers
+        run: docker ps --format '{{.Names}}\t{{.Status}}\t{{.Image}}' | grep -iE "footprint|nta" || true
+      - name: app logs (last 120)
+        run: docker compose -p footprint -f /opt/footprint/current/deploy/docker-compose.yml logs --tail 120 footprint 2>&1 | grep -viE "password|secret|token=" || true
+      - name: recorded ticks
+        run: docker compose -p footprint -f /opt/footprint/current/deploy/docker-compose.yml exec -T footprint sh -c 'ls /data/ticks/ 2>/dev/null; for d in /data/ticks/*/; do echo "$d $(ls $d | wc -l) files $(du -sh $d | cut -f1)"; done'
+      - name: engine state
+        run: |
+          docker compose -p footprint -f /opt/footprint/current/deploy/docker-compose.yml exec -T footprint python - <<'PY'
+          import json, os, sqlite3, urllib.request
+          from app.api import make_cookie
+          ck = make_cookie(os.environ["FP_SESSION_SECRET"], "diag")
+          def get(path):
+              r = urllib.request.Request("http://localhost:8000" + path, headers={"Cookie": "fp_session=" + ck})
+              return json.load(urllib.request.urlopen(r, timeout=10))
+          st = get("/api/status")
+          print("FEED", st["feed"], "MODE", st["mode"], "AUTO", st["auto"], "TOKEN_OK", st["token_ok"], "KILLED", st["killed"])
+          print("INSTRUMENTS", [(i["name"], i["tradingsymbol"], i["row"], i["lot_size"]) for i in st["instruments"]])
+          print("SIGNALS_TODAY", len(st["signals"]))
+          for s in st["signals"][:15]:
+              print("  SIG", s["ts"][11:19], s["sym"], s["setup"], s["side"], s["status"], s["reason"][:90])
+          print("POSITIONS", st["positions"])
+          for i in st["instruments"]:
+              sn = get("/api/snapshot?sym=" + urllib.parse.quote(i["name"]) + "&tf=3&n=200")
+              bars = sn.get("bars", [])
+              lv = sn.get("live") or {}
+              print("SNAP", i["name"], "ltp", sn.get("ltp"), "ts", sn.get("ts"), "closed_bars", len(bars), "live_v", lv.get("v"), "bids", len(sn.get("bids", [])))
+          db = sqlite3.connect("/data/footprint.db")
+          print("BARS_DB", db.execute("select sym, tf, count(*), min(t), max(t) from bars where t >= date('now') group by sym, tf").fetchall())
+          for r in db.execute("select ts, kind, sym, payload from events order by id desc limit 25"):
+              print("  EV", r)
+          PY
