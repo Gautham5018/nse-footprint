@@ -1,4 +1,4 @@
-# Read-only diagnostics on the host. Lives on branch `diag`; run with workflow_dispatch (ref=diag). Never restarts anything.
+# Read-only diagnostics on the host. Runs on push to branch `diag`. Never restarts anything.
 name: diag
 on: { push: { branches: [diag] } }
 permissions: { contents: read }
@@ -7,35 +7,26 @@ jobs:
     runs-on: [self-hosted, footprint]
     timeout-minutes: 5
     steps:
-      - name: containers
-        run: docker ps --format '{{.Names}}\t{{.Status}}\t{{.Image}}' | grep -iE "footprint|nta" || true
-      - name: app logs (last 120)
-        run: docker compose -p footprint -f /opt/footprint/current/deploy/docker-compose.yml logs --tail 120 footprint 2>&1 | grep -viE "password|secret|token=" || true
-      - name: recorded ticks
-        run: docker compose -p footprint -f /opt/footprint/current/deploy/docker-compose.yml exec -T footprint sh -c 'ls /data/ticks/ 2>/dev/null; for d in /data/ticks/*/; do echo "$d $(ls $d | wc -l) files $(du -sh $d | cut -f1)"; done'
-      - name: engine state
+      - name: agent capture inventory
         run: |
-          docker compose -p footprint -f /opt/footprint/current/deploy/docker-compose.yml exec -T footprint python - <<'PY'
-          import json, os, sqlite3, urllib.request
-          from app.api import make_cookie
-          ck = make_cookie(os.environ["FP_SESSION_SECRET"], "diag")
-          def get(path):
-              r = urllib.request.Request("http://localhost:8000" + path, headers={"Cookie": "fp_session=" + ck})
-              return json.load(urllib.request.urlopen(r, timeout=10))
-          st = get("/api/status")
-          print("FEED", st["feed"], "MODE", st["mode"], "AUTO", st["auto"], "TOKEN_OK", st["token_ok"], "KILLED", st["killed"])
-          print("INSTRUMENTS", [(i["name"], i["tradingsymbol"], i["row"], i["lot_size"]) for i in st["instruments"]])
-          print("SIGNALS_TODAY", len(st["signals"]))
-          for s in st["signals"][:15]:
-              print("  SIG", s["ts"][11:19], s["sym"], s["setup"], s["side"], s["status"], s["reason"][:90])
-          print("POSITIONS", st["positions"])
-          for i in st["instruments"]:
-              sn = get("/api/snapshot?sym=" + urllib.parse.quote(i["name"]) + "&tf=3&n=200")
-              bars = sn.get("bars", [])
-              lv = sn.get("live") or {}
-              print("SNAP", i["name"], "ltp", sn.get("ltp"), "ts", sn.get("ts"), "closed_bars", len(bars), "live_v", lv.get("v"), "bids", len(sn.get("bids", [])))
-          db = sqlite3.connect("/data/footprint.db")
-          print("BARS_DB", db.execute("select sym, tf, count(*), min(t), max(t) from bars where t >= date('now') group by sym, tf").fetchall())
-          for r in db.execute("select ts, kind, sym, payload from events order by id desc limit 25"):
-              print("  EV", r)
+          C=$(docker ps --format '{{.Names}}' | grep -E "nta.*worker" | head -1); echo "worker=$C"
+          docker exec "$C" sh -c 'ls /data/capture 2>/dev/null | head -50; for d in /data/capture/*/; do echo "$d $(ls $d | wc -l) files $(du -sh $d | cut -f1)"; done' || true
+          docker exec "$C" sh -c 'ls /data 2>/dev/null; ls /data/bhavcopy 2>/dev/null | head -3; ls /data/bhavcopy 2>/dev/null | wc -l' || true
+      - name: capture sample
+        run: |
+          C=$(docker ps --format '{{.Names}}' | grep -E "nta.*worker" | head -1)
+          docker exec -i "$C" python - <<'PY'
+          from pathlib import Path
+          import pandas as pd
+          base = Path("/data/capture")
+          days = sorted(p.name for p in base.iterdir() if p.is_dir()) if base.exists() else []
+          print("DAYS", days)
+          if days:
+              from app.capture import load_day
+              df = load_day(base, days[-1])
+              print("COLUMNS", list(df.columns)); print("ROWS", len(df))
+              if "kind" in df: print(df.groupby("kind").size().to_dict())
+              opt = df[df.get("kind", "") == "INDEX_OPT"] if "kind" in df else df
+              print(opt.head(3).to_string())
+              if "underlying" in opt: print(opt.groupby(["underlying", "expiry"]).size().to_dict())
           PY
