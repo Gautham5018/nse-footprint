@@ -1,6 +1,6 @@
 # Read-only diagnostics on the host. Lives on branch `diag`; run with workflow_dispatch (ref=diag). Never restarts anything.
 name: diag
-on: { workflow_dispatch: {} }
+on: { push: { branches: [diag] } }
 permissions: { contents: read }
 jobs:
   diag:
