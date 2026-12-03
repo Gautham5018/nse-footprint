@@ -39,9 +39,10 @@ def test_websocket_rejects_without_cookie(tmp_path):
     c, _ = client(tmp_path)
     import pytest
     from starlette.websockets import WebSocketDisconnect
-    with pytest.raises(WebSocketDisconnect):
+    with pytest.raises(WebSocketDisconnect) as e:
         with c.websocket_connect("/ws?sym=NIFTY%20FUT&tf=3") as ws:
             ws.receive_json()
+    assert e.value.code == 4401          # the page turns this into the login form
 
 
 def test_pnl_and_backtest_endpoints(tmp_path):

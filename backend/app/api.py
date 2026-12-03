@@ -236,10 +236,10 @@ def build_app(engine, settings, on_startup=None) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
-        if not authed(sock.cookies.get(COOKIE)):
-            await sock.close(code=4401)
-            return
         await sock.accept()
+        if not authed(sock.cookies.get(COOKIE)):
+            await sock.close(code=4401)          # accepted first, so the browser sees 4401 and shows the login form
+            return
         sym = sock.query_params.get("sym", "")
         tf = int(sock.query_params.get("tf", "3"))
         try:

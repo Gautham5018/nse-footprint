@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -27,6 +28,7 @@ class Supervisor:
         self.e = engine
         self.feed = None
         self.token = None
+        self.started_once = False
         self._stop = False
 
     def status(self, state, note=""):
@@ -81,6 +83,16 @@ class Supervisor:
 
     def _start_kite(self, tok):
         from kiteconnect import KiteConnect
+        if self.started_once:
+            # KiteTicker runs on Twisted's reactor, which cannot be restarted inside one process. A new day's token
+            # therefore needs a fresh process: exit and let Docker (restart: unless-stopped) start us again; the
+            # new process warms up from today's recorded ticks.
+            log.warning("new Kite session — restarting the process to open a fresh ticker")
+            if self.feed:
+                self.feed.stop()
+            if recorder:
+                recorder.flush()
+            os._exit(3)
         try:
             if self.feed:
                 self.feed.stop()
@@ -103,6 +115,7 @@ class Supervisor:
             self.e.token_ok = True
             self.feed = KiteFeed(settings.kite_api_key, tok, [i.token for i in insts], self.e.on_ticks, self.status)
             self.feed.start()
+            self.started_once = True
             self.token = tok
         except Exception as e:
             log.exception("kite start failed")
