@@ -29,6 +29,7 @@ class Supervisor:
         self.feed = None
         self.token = None
         self.started_once = False
+        self.started_at = datetime.now(IST)
         self._stop = False
 
     def status(self, state, note=""):
@@ -79,7 +80,32 @@ class Supervisor:
                 self.token = None
             elif tok != self.token:
                 self._start_kite(tok)
+            else:
+                self._watchdog()
             time.sleep(20)
+
+    def _watchdog(self, now=None, stale_after=180):
+        """Market hours with a valid session but no tick for `stale_after` s → restart the process (fresh ticker,
+        warm-up from today's recording). Returns True if it decided to restart (tests patch _exit)."""
+        now = now or datetime.now(IST)
+        if now.weekday() >= 5 or not ("09:16" <= now.strftime("%H:%M") < "15:29"):
+            return False
+        last = max((st.last.ts for st in self.e.insts.values() if st.last), default=None)
+        since = (now - last).total_seconds() if last else (now - self.started_at).total_seconds()
+        if since < stale_after:
+            return False
+        log.warning("watchdog: no ticks for %.0fs during market hours — restarting", since)
+        self.e.store.event("WATCHDOG_RESTART", seconds=round(since), feed=self.e.feed_status.get("state"))
+        if self.feed:
+            self.feed.stop()
+        if recorder:
+            recorder.flush()
+        self._exit(3)
+        return True
+
+    @staticmethod
+    def _exit(code):
+        os._exit(code)
 
     def _start_kite(self, tok):
         from kiteconnect import KiteConnect
@@ -92,7 +118,7 @@ class Supervisor:
                 self.feed.stop()
             if recorder:
                 recorder.flush()
-            os._exit(3)
+            self._exit(3)
         try:
             if self.feed:
                 self.feed.stop()
