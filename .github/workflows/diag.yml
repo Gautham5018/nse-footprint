@@ -5,25 +5,33 @@ permissions: { contents: read }
 jobs:
   diag:
     runs-on: [self-hosted, footprint]
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
-      - name: footprint state
+      - name: SENSEX PCR_SHIFT trade path (read-only)
         run: |
-          F=/opt/footprint/current/deploy/docker-compose.yml
-          docker ps -a --format '{{.Names}}\t{{.Status}}' | grep -iE "footprint|nta" || true
-          docker compose -p footprint -f $F exec -T footprint sh -c 'for d in /data/ticks/*/; do echo "TICKDIR $d $(ls $d | wc -l) files $(du -sh $d | cut -f1)"; done; ls -la /data/ticks/2026-12-03 2>/dev/null | tail -3' || true
-          docker compose -p footprint -f $F exec -T footprint python - <<'PY' || true
-          import json, os, urllib.request
-          from app.api import make_cookie
-          ck = make_cookie(os.environ["FP_SESSION_SECRET"], "diag")
-          def get(p):
-              return json.load(urllib.request.urlopen(urllib.request.Request("http://localhost:8000" + p, headers={"Cookie": "fp_session=" + ck}), timeout=10))
-          st = get("/api/status")
-          print("FEED", st["feed"], "TOKEN_OK", st["token_ok"], "MODE", st["mode"], "AUTO", st["auto"])
-          for i in st["instruments"][:7]:
-              sn = get("/api/snapshot?sym=" + urllib.parse.quote(i["name"]) + "&tf=3&n=300")
-              print("SNAP", i["name"], i["tradingsymbol"], "ltp", sn.get("ltp"), "ts", sn.get("ts"), "bars", len(sn.get("bars", [])))
-          print("SIGNALS", len(st["signals"]))
+          W=$(docker ps --format '{{.Names}}' | grep -E "nta.*worker" | head -1)
+          docker exec -i "$W" python - <<'PY'
+          from pathlib import Path
+          import pandas as pd, json
+          from app.options_lab import load_index_rows, _pcr_now, Lab
+          base = Path("/data/capture"); day = "2026-12-03"
+          df = load_index_rows(base, day, {265: "SENSEX"})
+          df = df[(df.underlying == "SENSEX") | (df.token == 265)]
+          df["minute"] = pd.to_datetime(df.minute)
+          spot = df[df.token == 265].sort_values("minute").set_index("minute")
+          print("SPOT_OPEN", spot.open.iloc[0], "first", spot.index[0])
+          opt = df[(df.kind == "INDEX_OPT") & (df.strike == 83500) & (df.opt == "PE")]
+          opt = opt[opt.expiry.astype(str).str[:10] == opt.expiry.astype(str).str[:10].min()].sort_values("minute").set_index("minute")
+          print("EXPIRY", opt.expiry.iloc[0], "rows", len(opt))
+          j = opt.join(spot[["close"]].rename(columns={"close": "spot"}), how="left")
+          for m, r in j.iterrows():
+              hm = m.strftime("%H:%M")
+              if hm >= "10:00" and (m.minute % 3 == 0 or hm <= "10:10"):
+                  print("ROW", hm, "spot", round(r.spot, 1) if r.spot == r.spot else None, "o", r.open, "h", r.high, "l", r.low, "c", r.close, "bid", r.bid, "ask", r.ask)
+          # PCR path (nearest expiry, captured strikes)
+          o = df[df.kind == "INDEX_OPT"]; exp = o.expiry.astype(str).str[:10].min(); o = o[o.expiry.astype(str).str[:10] == exp]
+          pcr = o.groupby(["minute", "opt"]).oi.sum().unstack()
+          pcr = (pcr["PE"] / pcr["CE"]).dropna()
+          for m, v in pcr.items():
+              if m.minute % 15 == 0: print("PCR", m.strftime("%H:%M"), round(v, 3))
           PY
-      - name: footprint logs
-        run: docker compose -p footprint -f /opt/footprint/current/deploy/docker-compose.yml logs --since 6h footprint 2>&1 | grep -vE "GET /|POST /|WebSocket|connection open|connection closed" | grep -viE "password|secret" | tail -60 || true
