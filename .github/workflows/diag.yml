@@ -12,4 +12,7 @@ jobs:
           D=$(docker ps --format '{{.Names}}' | grep -E "nta.*db" | head -1)
           docker exec "$D" psql -U nta -d nta -At -c "select 'OPEN_POSITIONS', mode, count(*) from positions where status not in ('CLOSED','CANCELLED','REJECTED') group by mode;" || true
           docker exec "$D" psql -U nta -d nta -At -c "select key, left(value::text, 300) from kv where key in ('session','session_state','live_session','paper_session','engine_state','worker_status') or key like 'session%';" || true
-          docker exec "$D" psql -U nta -d nta -At -c "select 'COLS', string_agg(column_name, ',') from information_schema.columns where table_name='positions';" || true
+          docker exec "$D" psql -U nta -d nta -At -c "select 'LAB', value->>'date', value->>'updated_at', json_array_length(value->'signals_today'), json_array_length(value->'open'), json_array_length(value->'closed_today') from kv where key='options_lab';" || true
+          docker exec "$D" psql -U nta -d nta -At -c "select 'LOTS', value::text from kv where key='lab_lot_sizes';" || true
+          W=$(docker ps --format '{{.Names}}' | grep -E "nta.*worker" | head -1)
+          docker logs --since 10m "$W" 2>&1 | grep -iE "options lab|capture universe|error|traceback" | tail -15 || true
