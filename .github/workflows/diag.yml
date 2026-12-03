@@ -7,31 +7,37 @@ jobs:
     runs-on: [self-hosted, footprint]
     timeout-minutes: 8
     steps:
-      - name: SENSEX PCR_SHIFT trade path (read-only)
+      - name: open lab position + path (read-only)
         run: |
           W=$(docker ps --format '{{.Names}}' | grep -E "nta.*worker" | head -1)
           docker exec -i "$W" python - <<'PY'
           from pathlib import Path
           import pandas as pd, json
-          from app.options_lab import load_index_rows, _pcr_now, Lab
-          base = Path("/data/capture"); day = "2026-12-03"
-          df = load_index_rows(base, day, {265: "SENSEX"})
-          df = df[(df.underlying == "SENSEX") | (df.token == 265)]
-          df["minute"] = pd.to_datetime(df.minute)
-          spot = df[df.token == 265].sort_values("minute").set_index("minute")
-          print("SPOT_OPEN", spot.open.iloc[0], "first", spot.index[0])
-          opt = df[(df.kind == "INDEX_OPT") & (df.strike == 83500) & (df.opt == "PE")]
-          opt = opt[opt.expiry.astype(str).str[:10] == opt.expiry.astype(str).str[:10].min()].sort_values("minute").set_index("minute")
-          print("EXPIRY", opt.expiry.iloc[0], "rows", len(opt))
-          j = opt.join(spot[["close"]].rename(columns={"close": "spot"}), how="left")
-          for m, r in j.iterrows():
-              hm = m.strftime("%H:%M")
-              if hm >= "10:00" and (m.minute % 3 == 0 or hm <= "10:10"):
-                  print("ROW", hm, "spot", round(r.spot, 1) if r.spot == r.spot else None, "o", r.open, "h", r.high, "l", r.low, "c", r.close, "bid", r.bid, "ask", r.ask)
-          # PCR path (nearest expiry, captured strikes)
-          o = df[df.kind == "INDEX_OPT"]; exp = o.expiry.astype(str).str[:10].min(); o = o[o.expiry.astype(str).str[:10] == exp]
-          pcr = o.groupby(["minute", "opt"]).oi.sum().unstack()
-          pcr = (pcr["PE"] / pcr["CE"]).dropna()
-          for m, v in pcr.items():
-              if m.minute % 15 == 0: print("PCR", m.strftime("%H:%M"), round(v, 3))
+          from app.db import make_session_factory, kv_get
+          from app.config import settings
+          from app.options_lab import load_index_rows
+          sf = make_session_factory(settings.database_url)
+          with sf() as s:
+              st = kv_get(s, "options_lab", {}) or {}
+          print("UPDATED", st.get("updated_at"))
+          for p in st.get("open", []):
+              print("OPEN", json.dumps({k: p.get(k) for k in ("strategy","underlying","symbol","strike","opt","expiry","entry_at","entry","lots","qty","stop","target","last","shadow","reason","lot_risk")}))
+          for g in st.get("signals_today", []):
+              print("SIG", g["at"][11:16], g["underlying"], g["strategy"], g["side"], g["symbol"], g.get("decision"), (g.get("outcome") or {}).get("exit_reason"), (g.get("outcome") or {}).get("net"), g["reason"][:80])
+          tgt = [p for p in st.get("open", []) if p.get("strike") == 25600 and p.get("opt") == "PE"]
+          if tgt:
+              p = tgt[0]
+              base = Path("/data/capture"); day = "2026-12-03"
+              df = load_index_rows(base, day, {256265: "NIFTY"})
+              df["minute"] = pd.to_datetime(df.minute)
+              spot = df[df.token == 256265].sort_values("minute").set_index("minute")
+              print("SPOT_OPEN", spot.open.iloc[0], "DAY_HIGH", spot.high.max(), "DAY_LOW", spot.low.min())
+              o = df[(df.kind == "INDEX_OPT") & (df.strike == 25600) & (df.opt == "PE") & (df.expiry.astype(str).str[:10] == p["expiry"])].sort_values("minute").set_index("minute")
+              fut = df[(df.kind == "INDEX_FUT")].sort_values("minute")
+              fut = fut[fut.expiry.astype(str).str[:10] == fut.expiry.astype(str).str[:10].min()].set_index("minute")
+              j = o.join(spot[["close"]].rename(columns={"close": "spot"}), how="left").join(fut[["close", "oi"]].rename(columns={"close": "fut", "oi": "fut_oi"}), how="left")
+              e = pd.Timestamp(p["entry_at"])
+              for m, r in j[j.index >= e - pd.Timedelta(minutes=20)].iterrows():
+                  if m.minute % 3 == 0 or abs((m - e).total_seconds()) <= 180:
+                      print("ROW", m.strftime("%H:%M"), "spot", round(r.spot, 1) if r.spot == r.spot else None, "o", r.open, "h", r.high, "l", r.low, "c", r.close, "bid", r.bid, "oi", r.oi, "fut", r.fut, "fut_oi", r.fut_oi)
           PY
