@@ -7,43 +7,28 @@ jobs:
     runs-on: [self-hosted, footprint]
     timeout-minutes: 8
     steps:
-      - name: today's lab trades + index paths (read-only)
+      - name: worker stall at 12:15 IST (read-only)
         run: |
+          docker ps --format '{{.Names}} {{.Status}} {{.RunningFor}}'
           W=$(docker ps --format '{{.Names}}' | grep -E "nta.*worker" | head -1)
+          echo "WORKER $W"; docker inspect -f 'started={{.State.StartedAt}} restarts={{.RestartCount}} oom={{.State.OOMKilled}}' "$W"
+          echo "=== logs 06:35-07:05 UTC ==="
+          docker logs --since 2026-12-04T06:35:00 --until 2026-12-04T07:05:00 "$W" 2>&1 | tail -80
+          echo "=== last 60 lines ==="
+          docker logs --tail 60 "$W" 2>&1
+          echo "=== capture files today ==="
+          docker exec "$W" sh -c 'ls -la --time-style=+%H:%M /data/capture/2026-12-04/ | tail -15; du -sh /data/capture; df -h /data | tail -1'
+          free -m; uptime
+          docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'
           docker exec -i "$W" python - <<'PY'
-          from pathlib import Path
-          import pandas as pd, json
           from app.db import make_session_factory, kv_get
           from app.config import settings
-          from app.options_lab import load_index_rows
           sf = make_session_factory(settings.database_url)
           with sf() as s:
-              st = kv_get(s, "options_lab", {}) or {}
-              toks = kv_get(s, "index_tokens", {}) or {}
-          day = st.get("date"); print("DAY", day, "UPDATED", st.get("updated_at"), "TOKENS", toks)
-          for g in st.get("signals_today", []):
-              print("SIG", g["at"][11:16], g["underlying"], g["strategy"], g["side"], g["symbol"], "spot", g.get("spot"), g.get("decision"), json.dumps(g.get("outcome")), "|", g["reason"][:90])
-          trades = st.get("open", []) + st.get("closed_today", [])
-          for p in trades:
-              print("TRADE", json.dumps({k: p.get(k) for k in ("strategy","underlying","symbol","strike","opt","expiry","entry_at","entry","lots","qty","stop","target","exit","exit_at","exit_reason","net","risk","lot_risk","shadow","last")}))
-          itok = {int(t): u for u, t in toks.items()}
-          df = load_index_rows(Path("/data/capture"), day, itok)
-          df["minute"] = pd.to_datetime(df.minute)
-          for t, u in itok.items():
-              sp = df[df.token == t].sort_values("minute")
-              if len(sp):
-                  print("INDEX", u, "open", sp.open.iloc[0], "high", sp.high.max(), "@", sp.loc[sp.high.idxmax(), "minute"].strftime("%H:%M"),
-                        "low", sp.low.min(), "@", sp.loc[sp.low.idxmin(), "minute"].strftime("%H:%M"), "last", sp.close.iloc[-1], sp.minute.iloc[-1].strftime("%H:%M"))
-          for p in trades:
-              tok = {v: k for k, v in itok.items()}.get(p["underlying"])
-              sp = df[df.token == tok].sort_values("minute").set_index("minute")[["close", "high", "low"]].rename(columns=lambda c: "s_" + c)
-              o = df[(df.kind == "INDEX_OPT") & (df.underlying == p["underlying"]) & (df.strike == p["strike"]) & (df.opt == p["opt"]) & (df.expiry.astype(str).str[:10] == p["expiry"])].sort_values("minute").set_index("minute")
-              j = o[["high", "low", "close", "bid", "ask"]].join(sp, how="left")
-              e = pd.Timestamp(p["entry_at"]); a = j[j.index >= e]
-              if not len(a): continue
-              print("PATH", p["symbol"], p["strategy"], "entry_spot", a.s_close.iloc[0], "opt_max", a.high.max(), "@", a.high.idxmax().strftime("%H:%M"), "spot_then", a.loc[a.high.idxmax(), "s_close"],
-                    "opt_min", a.low.min(), "@", a.low.idxmin().strftime("%H:%M"), "spot_then", a.loc[a.low.idxmin(), "s_close"], "spot_hi", a.s_high.max(), "spot_lo", a.s_low.min())
-              for m, r in a.iterrows():
-                  if m.minute % 10 == 0 or m == a.index[0]:
-                      print("  ", m.strftime("%H:%M"), "spot", r.s_close, "opt", r.close, "h", r.high, "l", r.low)
+              for k in ("worker_heartbeat", "capture_status", "kite_session", "worker_status"):
+                  v = kv_get(s, k, None)
+                  if k == "kite_session" and isinstance(v, dict):
+                      v = {x: v.get(x) for x in v if "token" not in x.lower() and "secret" not in x.lower()}
+                  print(k, str(v)[:400])
           PY
+          grep -E "^CAPITAL|^RISK" /opt/nta/deploy/.env || echo "no CAPITAL override in .env"
