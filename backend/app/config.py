@@ -46,7 +46,7 @@ class FlowConfig:
 
 @dataclass(frozen=True)
 class RiskConfig:
-    capital: float = env("CAPITAL", 74_000.0)
+    capital: float = env("CAPITAL", 100_000.0)
     risk_per_trade: float = env("RISK_PER_TRADE", 2_000.0)       # rupees at stop
     max_daily_loss: float = env("MAX_DAILY_LOSS", 5_000.0)       # rupees, realised + open
     max_open_positions: int = env("MAX_OPEN_POSITIONS", 2)
