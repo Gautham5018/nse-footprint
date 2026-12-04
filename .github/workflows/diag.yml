@@ -5,40 +5,21 @@ permissions: { contents: read }
 jobs:
   diag:
     runs-on: [self-hosted, footprint]
-    timeout-minutes: 12
+    timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v4
-        with: { ref: diag }
-      - name: dry-run new options lab over recorded days (in memory, writes nothing)
+      - name: post-deploy check (read-only)
         run: |
           W=$(docker ps --format '{{.Names}}' | grep -E "nta.*worker" | head -1)
-          docker cp olab_new.py "$W":/tmp/olab_new.py
+          docker logs --since 15m "$W" 2>&1 | grep -v WAITING | tail -25
           docker exec -i "$W" python - <<'PY'
-          import importlib.util, sys, json, collections
-          from pathlib import Path
-          spec = importlib.util.spec_from_file_location("app.olab_new", "/tmp/olab_new.py")
-          L = importlib.util.module_from_spec(spec); L.__package__ = "app"; sys.modules["app.olab_new"] = L; spec.loader.exec_module(L)
           from app.db import make_session_factory, kv_get
           from app.config import settings
-          from app.charges import option_round_trip_charges
           sf = make_session_factory(settings.database_url)
+          print("CAPITAL", settings.risk.capital, "RISK", settings.risk.risk_per_trade)
           with sf() as s:
-              toks = kv_get(s, "index_tokens", {}) or {}
-              lots = kv_get(s, "lab_lot_sizes", {}) or {}
-          base = Path("/data/capture")
-          lab = L.Lab(L.lot_size_resolver(base, lots), lambda b, sp, q, x: option_round_trip_charges(b, sp, q, x).total,
-                      500.0, {int(t): u for u, t in toks.items()}, max_lot_risk=5000.0)
-          days = L.recorded_days(base); print("DAYS", days)
-          for d in days:
-              df = L.load_index_rows(base, d, lab.index_tokens)
-              if df.empty: continue
-              lab.on_minute_rows(df); lab.end_of_day(__import__("pandas").to_datetime(df.minute).max().to_pydatetime())
-          print("DECISIONS", collections.Counter(g["decision"] for g in lab.signals))
-          for g in lab.signals:
-              if g["day"] >= "2026-12-03":
-                  print("SIG", g["at"][:16], g["underlying"], g["strategy"], g["side"], g["decision"], (g.get("outcome") or {}).get("net"), json.dumps(g.get("variants")), "|", g["reason"][-70:])
-          print("SUMMARY", json.dumps(lab.summary()))
-          print("SUMMARY_ALL", json.dumps(lab.summary_all()))
-          print("VARIANTS", json.dumps(L.summarize_variants(lab.vclosed)))
-          print("BY_UND", json.dumps(L.summarize_underlyings(lab.closed, include_shadow=True)))
+              print("STATUS", kv_get(s, "worker_status", {}))
+              r = kv_get(s, "options_lab_replay", {}) or {}
+              print("REPLAY", r.get("generated_at"), r.get("days"), "variants" in r, list((r.get("by_underlying") or {}).keys()))
+              d = kv_get(s, "lab_daily_bars", {}) or {}
+              print("DAILY_BARS", len(d), kv_get(s, "lab_daily_bars_asof", {}))
           PY
