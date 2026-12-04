@@ -7,7 +7,7 @@ jobs:
     runs-on: [self-hosted, footprint]
     timeout-minutes: 8
     steps:
-      - name: open lab position + path (read-only)
+      - name: today's lab trades + index paths (read-only)
         run: |
           W=$(docker ps --format '{{.Names}}' | grep -E "nta.*worker" | head -1)
           docker exec -i "$W" python - <<'PY'
@@ -19,25 +19,31 @@ jobs:
           sf = make_session_factory(settings.database_url)
           with sf() as s:
               st = kv_get(s, "options_lab", {}) or {}
-          print("UPDATED", st.get("updated_at"))
-          for p in st.get("open", []):
-              print("OPEN", json.dumps({k: p.get(k) for k in ("strategy","underlying","symbol","strike","opt","expiry","entry_at","entry","lots","qty","stop","target","last","shadow","reason","lot_risk")}))
+              toks = kv_get(s, "index_tokens", {}) or {}
+          day = st.get("date"); print("DAY", day, "UPDATED", st.get("updated_at"), "TOKENS", toks)
           for g in st.get("signals_today", []):
-              print("SIG", g["at"][11:16], g["underlying"], g["strategy"], g["side"], g["symbol"], g.get("decision"), (g.get("outcome") or {}).get("exit_reason"), (g.get("outcome") or {}).get("net"), g["reason"][:80])
-          tgt = [p for p in st.get("open", []) if p.get("strike") == 25600 and p.get("opt") == "PE"]
-          if tgt:
-              p = tgt[0]
-              base = Path("/data/capture"); day = "2026-12-03"
-              df = load_index_rows(base, day, {256265: "NIFTY"})
-              df["minute"] = pd.to_datetime(df.minute)
-              spot = df[df.token == 256265].sort_values("minute").set_index("minute")
-              print("SPOT_OPEN", spot.open.iloc[0], "DAY_HIGH", spot.high.max(), "DAY_LOW", spot.low.min())
-              o = df[(df.kind == "INDEX_OPT") & (df.strike == 25600) & (df.opt == "PE") & (df.expiry.astype(str).str[:10] == p["expiry"])].sort_values("minute").set_index("minute")
-              fut = df[(df.kind == "INDEX_FUT")].sort_values("minute")
-              fut = fut[fut.expiry.astype(str).str[:10] == fut.expiry.astype(str).str[:10].min()].set_index("minute")
-              j = o.join(spot[["close"]].rename(columns={"close": "spot"}), how="left").join(fut[["close", "oi"]].rename(columns={"close": "fut", "oi": "fut_oi"}), how="left")
-              e = pd.Timestamp(p["entry_at"])
-              for m, r in j[j.index >= e - pd.Timedelta(minutes=20)].iterrows():
-                  if m.minute % 3 == 0 or abs((m - e).total_seconds()) <= 180:
-                      print("ROW", m.strftime("%H:%M"), "spot", round(r.spot, 1) if r.spot == r.spot else None, "o", r.open, "h", r.high, "l", r.low, "c", r.close, "bid", r.bid, "oi", r.oi, "fut", r.fut, "fut_oi", r.fut_oi)
+              print("SIG", g["at"][11:16], g["underlying"], g["strategy"], g["side"], g["symbol"], "spot", g.get("spot"), g.get("decision"), json.dumps(g.get("outcome")), "|", g["reason"][:90])
+          trades = st.get("open", []) + st.get("closed_today", [])
+          for p in trades:
+              print("TRADE", json.dumps({k: p.get(k) for k in ("strategy","underlying","symbol","strike","opt","expiry","entry_at","entry","lots","qty","stop","target","exit","exit_at","exit_reason","net","risk","lot_risk","shadow","last")}))
+          itok = {int(t): u for u, t in toks.items()}
+          df = load_index_rows(Path("/data/capture"), day, itok)
+          df["minute"] = pd.to_datetime(df.minute)
+          for t, u in itok.items():
+              sp = df[df.token == t].sort_values("minute")
+              if len(sp):
+                  print("INDEX", u, "open", sp.open.iloc[0], "high", sp.high.max(), "@", sp.loc[sp.high.idxmax(), "minute"].strftime("%H:%M"),
+                        "low", sp.low.min(), "@", sp.loc[sp.low.idxmin(), "minute"].strftime("%H:%M"), "last", sp.close.iloc[-1], sp.minute.iloc[-1].strftime("%H:%M"))
+          for p in trades:
+              tok = {v: k for k, v in itok.items()}.get(p["underlying"])
+              sp = df[df.token == tok].sort_values("minute").set_index("minute")[["close", "high", "low"]].rename(columns=lambda c: "s_" + c)
+              o = df[(df.kind == "INDEX_OPT") & (df.underlying == p["underlying"]) & (df.strike == p["strike"]) & (df.opt == p["opt"]) & (df.expiry.astype(str).str[:10] == p["expiry"])].sort_values("minute").set_index("minute")
+              j = o[["high", "low", "close", "bid", "ask"]].join(sp, how="left")
+              e = pd.Timestamp(p["entry_at"]); a = j[j.index >= e]
+              if not len(a): continue
+              print("PATH", p["symbol"], p["strategy"], "entry_spot", a.s_close.iloc[0], "opt_max", a.high.max(), "@", a.high.idxmax().strftime("%H:%M"), "spot_then", a.loc[a.high.idxmax(), "s_close"],
+                    "opt_min", a.low.min(), "@", a.low.idxmin().strftime("%H:%M"), "spot_then", a.loc[a.low.idxmin(), "s_close"], "spot_hi", a.s_high.max(), "spot_lo", a.s_low.min())
+              for m, r in a.iterrows():
+                  if m.minute % 10 == 0 or m == a.index[0]:
+                      print("  ", m.strftime("%H:%M"), "spot", r.s_close, "opt", r.close, "h", r.high, "l", r.low)
           PY
