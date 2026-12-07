@@ -1,5 +1,5 @@
-"""P&L aggregation shared by the live journal and the backtester. Figures are GROSS: before brokerage, STT,
-exchange charges and GST."""
+"""P&L aggregation shared by the live journal and the backtester. Figures are NET of modelled charges (brokerage, STT,
+exchange, stamp, SEBI and GST — see costs.py) for trades closed after the charges fix."""
 from __future__ import annotations
 
 from datetime import date

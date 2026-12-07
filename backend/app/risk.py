@@ -5,6 +5,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 
+from . import costs
 from .config import IST, RiskConfig
 
 
@@ -38,6 +39,9 @@ class Risk:
         per_unit = abs(entry - stop)
         if per_unit <= 0:
             return Decision(False, "INVALID_STOP")
+        cost = costs.per_unit(inst.kind, entry, inst.lot_size if inst.kind == "FUT" else 100, self.cfg)
+        if self.cfg.min_r_to_cost and per_unit < self.cfg.min_r_to_cost * cost:
+            return Decision(False, f"STOP_TOO_SMALL_FOR_COSTS ({per_unit:g} < {self.cfg.min_r_to_cost:g}×{cost:.2f})")
         if inst.kind == "FUT":
             lots = math.floor(self.cfg.risk_per_trade / (per_unit * inst.lot_size))
             if lots < 1:

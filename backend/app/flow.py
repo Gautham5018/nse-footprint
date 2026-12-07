@@ -129,9 +129,12 @@ class Bar:
     def mean_row_vol(self):
         return self.volume / len(self.cells) if self.cells else 0.0
 
-    def imbalances(self, ratio: float, min_vol: int):
-        """Diagonal imbalances: buy at row p if ask[p] >= ratio*bid[p-row]; sell at p if bid[p] >= ratio*ask[p+row]."""
+    def imbalances(self, ratio: float, min_vol: int, min_frac: float = 0.0):
+        """Diagonal imbalances: buy at row p if ask[p] >= ratio*bid[p-row]; sell at p if bid[p] >= ratio*ask[p+row].
+        The aggressive side must also be >= min_frac × mean row volume: with ~1 s snapshot ticks a whole second of
+        volume is booked to one side, so thin cells show huge ratios that are classification noise, not intent."""
         buy, sell = set(), set()
+        min_vol = max(min_vol, min_frac * self.mean_row_vol())
         for p, (b, a) in self.cells.items():
             below = self.cells.get(round(p - self.row, 4))     # diagonal partner must exist (edge rows are skipped)
             above = self.cells.get(round(p + self.row, 4))

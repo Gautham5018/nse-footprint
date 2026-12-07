@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timedelta
 
+from . import costs
 from .brokers import KiteBroker, PaperBroker
 from .config import IST, Settings
 from .flow import Bar, BarBuilder, Classifier, DepthTracker, Tick, Trade
@@ -276,6 +277,10 @@ class Engine:
                 elif hit_t1 and not p["t1_done"]:
                     step = st.inst.lot_size if st.inst.kind == "FUT" else 1
                     half = (p["open_units"] // step // 2) * step
+                    if half < step and self.s.risk.single_lot_t1 == "EXIT":
+                        # cannot split: bank the full T1 instead of turning a 1.5R winner into a breakeven scratch
+                        self._paper_exit(st, p, p["open_units"], "T1")
+                        continue
                     if half >= step:
                         self._paper_exit(st, p, half, "T1", partial=True)
                     self.store.update_position(p["id"], t1_done=1, stop=p["entry"])
@@ -288,12 +293,21 @@ class Engine:
                 if hit_t2:
                     self._live_exit_async(st, p, p["open_units"], "T2")
                 elif hit_t1 and not p["t1_done"]:
+                    step = st.inst.lot_size if st.inst.kind == "FUT" else 1
+                    if (p["open_units"] // step // 2) * step < step and self.s.risk.single_lot_t1 == "EXIT":
+                        self.store.update_position(p["id"], t1_done=1)
+                        self._live_exit_async(st, p, p["open_units"], "T1")
+                        continue
                     self.store.update_position(p["id"], t1_done=1)
                     self.exec.submit(self._live_t1, st.inst, p["id"])
 
     def _book_exit(self, p, units, px, reason, partial):
         sgn = 1 if p["side"] == "LONG" else -1
-        pnl = sgn * (px - p["entry"]) * units
+        st = self.by_name.get(p["sym"])
+        kind = st.inst.kind if st else "FUT"
+        buy_px, sell_px = (p["entry"], px) if sgn > 0 else (px, p["entry"])
+        charges = costs.round_trip(kind, buy_px, sell_px, units, self.s.risk)
+        pnl = sgn * (px - p["entry"]) * units - charges          # NET of brokerage, STT, exchange, stamp, GST
         realised = (p["realised"] or 0) + pnl
         left = p["open_units"] - units
         if partial and left > 0:
@@ -301,7 +315,8 @@ class Engine:
         else:
             self.store.update_position(p["id"], open_units=0, realised=realised, pnl=round(realised, 2), status="CLOSED",
                                        exit_px=px, exit_reason=reason, closed=self.clock().isoformat())
-        self.store.event("EXIT", p["sym"], id=p["id"], reason=reason, price=px, units=units, pnl=round(pnl, 2), mode=p["mode"])
+        self.store.event("EXIT", p["sym"], id=p["id"], reason=reason, price=px, units=units, pnl=round(pnl, 2),
+                         charges=round(charges, 2), mode=p["mode"])
         self.version += 1
 
     def _paper_exit(self, st, p, units, reason, partial=False):

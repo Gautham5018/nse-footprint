@@ -37,4 +37,5 @@ class Clock:
 def settings(tmp_path, **risk):
     from dataclasses import replace
     s = Settings(data_dir=str(tmp_path), feed="sim")
-    return replace(s, risk=replace(s.risk, **risk)) if risk else s
+    risk.setdefault("min_r_to_cost", 0.0)      # legacy engine tests use 30-pt NIFTY stops; cost gate tested separately
+    return replace(s, risk=replace(s.risk, **risk))

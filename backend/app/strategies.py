@@ -76,7 +76,7 @@ def stacked_imbalance(bars: list[Bar], cfg: FlowConfig) -> Signal | None:
     if not bars:
         return None
     last = bars[-1]
-    buy, sell = last.imbalances(cfg.imbalance_ratio, cfg.imbalance_min_vol)
+    buy, sell = last.imbalances(cfg.imbalance_ratio, cfg.imbalance_min_vol, cfg.imbalance_min_frac)
     mid = (last.high + last.low) / 2
     st = last.stacked(buy, cfg.stacked_rows)
     if st and last.delta > 0 and last.close >= mid:

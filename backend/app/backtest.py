@@ -1,6 +1,6 @@
 """RECORDED-TICK BACKTEST: replays ticks saved by TickRecorder through the same Engine, setups, risk gates and
 paper fills used live (Auto-trade on, paper mode). Kite provides no historical ticks or depth, so only days this
-app recorded can be tested. Results are gross of charges.
+app recorded can be tested. Results are net of modelled charges (costs.py).
 
 Memory-safe: recorded Parquet files are 30-second chunks, read one at a time.
 """
@@ -136,7 +136,7 @@ class BacktestJob:
                 trades += closed
                 sigs += len(signals)
                 self.store.set("backtest_status", {"state": "RUNNING", "done": i + 1, "total": len(days), "current": day, "params": params})
-            res = {"label": "RECORDED-TICK BACKTEST (gross, before charges)", "params": params, "signals": sigs,
+            res = {"label": "RECORDED-TICK BACKTEST (net of modelled charges)", "params": params, "signals": sigs,
                    "report": pnl_report(trades), "setups": setup_stats(trades),
                    "trades": [{k: p.get(k) for k in ("day", "sym", "setup", "side", "lots", "units", "entry", "stop0", "exit_px",
                                                      "exit_reason", "pnl", "opened", "closed")} for p in trades][-1000:],

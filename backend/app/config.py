@@ -28,6 +28,8 @@ class FlowConfig:
     """Order-flow thresholds used by the footprint builder and the strategies."""
     imbalance_ratio: float = env("IMBALANCE_RATIO", 3.0)        # diagonal ask/bid ratio
     imbalance_min_vol: int = env("IMBALANCE_MIN_VOL", 1)          # minimum aggressive volume in the cell (units)
+    # aggressive side must also be >= this fraction of the bar's mean row volume (filters thin-cell noise)
+    imbalance_min_frac: float = env("IMBALANCE_MIN_FRAC", 0.5)
     stacked_rows: int = env("STACKED_ROWS", 3)                    # consecutive imbalance rows
     absorption_bars: int = env("ABSORPTION_BARS", 3)
     absorption_mult: float = env("ABSORPTION_MULT", 2.5)         # zone aggressive vol vs mean row vol
@@ -58,6 +60,22 @@ class RiskConfig:
     square_off_at: str = env("SQUARE_OFF_AT", "15:15")
     slippage_ticks: int = env("SLIPPAGE_TICKS", 1)
     stop_limit_buffer_pct: float = env("STOP_LIMIT_BUFFER_PCT", 0.5)
+    # ---- charges (percent of turnover unless noted); P&L is booked NET of these ----
+    charges_enabled: bool = env("CHARGES_ENABLED", True)
+    brokerage_per_order: float = env("BROKERAGE_PER_ORDER", 20.0)  # ₹, capped
+    brokerage_pct: float = env("BROKERAGE_PCT", 0.03)
+    fut_stt_sell_pct: float = env("FUT_STT_SELL_PCT", 0.05)       # from 1-Apr-2026
+    eq_stt_sell_pct: float = env("EQ_STT_SELL_PCT", 0.025)         # equity intraday
+    fut_exch_pct: float = env("FUT_EXCH_PCT", 0.00173)
+    eq_exch_pct: float = env("EQ_EXCH_PCT", 0.00297)
+    fut_stamp_buy_pct: float = env("FUT_STAMP_BUY_PCT", 0.002)
+    eq_stamp_buy_pct: float = env("EQ_STAMP_BUY_PCT", 0.003)
+    sebi_pct: float = env("SEBI_PCT", 0.0001)
+    gst_pct: float = env("GST_PCT", 18.0)
+    # stop distance must be >= this multiple of round-trip charges per unit, else the trade is skipped
+    min_r_to_cost: float = env("MIN_R_TO_COST", 3.0)
+    # 1-lot (unsplittable) positions at T1: EXIT books the whole 1.5R; BREAKEVEN keeps the old behaviour
+    single_lot_t1: str = env("SINGLE_LOT_T1", "EXIT")
 
 
 @dataclass(frozen=True)
