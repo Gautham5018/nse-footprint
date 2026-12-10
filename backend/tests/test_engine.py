@@ -1,181 +1,95 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 
-from app.config import IST
 from app.engine import Engine
-from app.risk import Risk
+from app.feeds import Tick, sim_universe
 from app.store import Store
-from app.strategies import Signal
-from tests.helpers import D0, NIFTY, STOCK, Clock, settings, tick
+from tests.helpers import D0, dip_and_reclaim, settings
 
 
-def mk(tmp_path, **risk):
-    s = settings(tmp_path, **risk)
-    clock = Clock(D0 + timedelta(minutes=30))
-    e = Engine(s, Store(str(tmp_path / "t.db")), clock=clock)
-    e.set_instruments([NIFTY, STOCK])
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def make(tmp_path, **cfg):
+    clock = Clock(D0)
+    e = Engine(settings(tmp_path), Store(str(tmp_path / "e.db")), clock=clock)
+    base = dict(direction="long", entry_start="09:15", entry_end="13:30", min_stop_pct=0.0, max_stop_pct=50.0,
+                universe="custom", custom_symbols="SIMA")
+    base.update(cfg)
+    e.update_config(base)
+    e.set_universe(sim_universe())
     return e, clock
 
 
-def feed(e, clock, px, vol, token=1):
-    clock.t = clock.t + timedelta(seconds=1)
-    e.on_ticks([tick(clock.t, px, vol, token=token)])
+def play(e, clock, token, path, o=500.0):
+    """Turn 5-minute candles into 1-minute ticks (o, h, l, c, c) with cumulative volume."""
+    cum = 0
+    for i, (bo, bh, bl, bc, bv) in enumerate(path):
+        for j, px in enumerate((bo, bh, bl, bc, bc)):
+            t = D0 + timedelta(minutes=5 * i + j, seconds=1)
+            clock.t = t
+            cum += bv / 5
+            e.on_ticks([Tick(token, t, px, cum, px - 0.05, px + 0.05)])
+            e.housekeeping()
+    clock.t = clock.t + timedelta(minutes=1, seconds=10)
+    e.housekeeping()
 
 
-def test_risk_sizing_never_forces_a_lot(tmp_path):
-    r = Risk(settings(tmp_path, risk_per_trade=2000.0).risk)
-    d = r.size(NIFTY, 24200, 24170)              # 30 pts × 65 = 1950 <= 2000
-    assert d.ok and d.lots == 1 and d.units == 65
-    d = r.size(NIFTY, 24200, 24160)              # 40 pts × 65 = 2600 > 2000
-    assert not d.ok and "BELOW_ONE_LOT" in d.reason
-    d = r.size(STOCK, 1000, 990)                  # 2000 / 10 = 200 shares, cap 74000*5/1000 = 370
-    assert d.ok and d.units == 200
+def test_paper_equity_trade_signal_entry_and_stop(tmp_path):
+    e, clock = make(tmp_path)
+    e.set_auto(True)
+    st = e.universe.stocks["SIMA"]
+    play(e, clock, st.token, dip_and_reclaim(500.0))
+    sigs = e.store.signals()
+    assert sigs and sigs[0]["side"] == "LONG" and sigs[0]["status"].startswith("TAKEN")
+    pos = e.store.open_positions()
+    assert len(pos) == 1 and pos[0]["instrument"] == "EQ" and pos[0]["mode"] == "paper" and pos[0]["qty"] > 0
+    stop = pos[0]["stop"]
+    clock.t += timedelta(minutes=1)
+    e.on_ticks([Tick(st.token, clock.t, stop - 1, 10**9, stop - 1.05, stop - 0.95)])
+    p = e.store.position(pos[0]["id"])
+    assert p["status"] == "CLOSED" and p["exit_reason"] == "STOP" and p["pnl"] < 0 and p["charges"] > 0
 
 
-def test_paper_lifecycle_t1_breakeven_then_t2(tmp_path):
-    e, clock = mk(tmp_path, risk_per_trade=4000.0)
-    feed(e, clock, 24200.0, 1000)
-    sid = e.store.add_signal("NIFTY FUT", 3, Signal("ABSORPTION", "LONG", 24200, 24170, 24245, 24290, "t", "x"), "PENDING")
-    ok, msg = e.take_signal(sid)
+def test_manual_mode_needs_take_and_option_leg(tmp_path):
+    e, clock = make(tmp_path, instrument="OPT", margin_per_trade=50000)
+    st = e.universe.stocks["SIMA"]
+    # quotes for every SIMA call so the ATM one is priced
+    for o in st.options:
+        e.quotes[o.token] = (9.9, 10.0, 10.0)
+    play(e, clock, st.token, dip_and_reclaim(500.0)[:10])
+    s = e.store.signals()[0]
+    assert s["status"] == "PENDING" and not e.store.open_positions()
+    ok, msg = e.take_signal(s["id"])
     assert ok, msg
     p = e.store.open_positions()[0]
-    assert p["mode"] == "paper" and p["lots"] == 2 and round(p["entry"], 2) == 24200.2   # ask + 1 tick slippage
-    feed(e, clock, 24246.0, 1100)                 # T1: half off, stop -> breakeven
+    assert p["instrument"] == "OPT" and p["tradingsymbol"].endswith("CE") and p["entry_px"] == 10.0
+    assert p["qty"] == p["lots"] * p["lot_size"] and p["margin"] <= 50000
+    e.quotes[p["token"]] = (12.0, 12.1, 12.0)
+    ok, _ = e.exit_position(p["id"])
     p = e.store.position(p["id"])
-    assert p["t1_done"] == 1 and p["open_units"] == 65 and p["stop"] == p["entry"]
-    feed(e, clock, 24291.0, 1200)                 # T2: rest off
-    p = e.store.position(p["id"])
-    assert p["status"] == "CLOSED" and p["exit_reason"] == "T2" and p["pnl"] > 0
+    assert ok and p["status"] == "CLOSED" and p["gross"] == round(2.0 * p["qty"], 2)
 
 
-def test_paper_stop(tmp_path):
-    e, clock = mk(tmp_path)
-    feed(e, clock, 24200.0, 1000)
-    sid = e.store.add_signal("NIFTY FUT", 3, Signal("ABSORPTION", "LONG", 24200, 24170, 24245, 24290, "t", "x"), "PENDING")
-    assert e.take_signal(sid)[0]
-    feed(e, clock, 24169.0, 1100)
-    p = e.store.positions()[0]
-    assert p["status"] == "CLOSED" and p["exit_reason"] == "STOP" and p["pnl"] < 0
-
-
-def test_signal_moved_away_is_not_taken(tmp_path):
-    e, clock = mk(tmp_path)
-    feed(e, clock, 24250.0, 1000)                 # already past T1
-    sid = e.store.add_signal("NIFTY FUT", 3, Signal("ABSORPTION", "LONG", 24200, 24170, 24245, 24290, "t", "x"), "PENDING")
-    ok, _ = e.take_signal(sid)
-    assert not ok and e.store.signal(sid)["status"] == "MOVED_AWAY"
-
-
-def test_live_mode_blocked_without_kite_session(tmp_path):
-    e, _ = mk(tmp_path)
+def test_kill_switch_and_live_requires_session(tmp_path):
+    e, clock = make(tmp_path)
     ok, msg = e.set_mode("live")
-    assert not ok and "Kite" in msg and e.mode == "paper"
+    assert not ok and "Kite" in msg
+    e.kill()
+    assert e.killed and e.mode == "paper" and e.store.get("auto") is False
+    ok, msg = e.set_mode("live")
+    assert not ok
 
 
-def test_kill_switch_flattens_and_blocks(tmp_path):
-    e, clock = mk(tmp_path)
-    feed(e, clock, 24200.0, 1000)
-    sid = e.store.add_signal("NIFTY FUT", 3, Signal("ABSORPTION", "LONG", 24200, 24170, 24245, 24290, "t", "x"), "PENDING")
-    e.take_signal(sid)
+def test_config_change_rebuilds_without_trading(tmp_path):
+    e, clock = make(tmp_path, direction="short")
     e.set_auto(True)
-    assert e.kill() == 1
-    assert not e.store.open_positions() and e.mode == "paper" and not e.auto and e.killed
-    ok, msg = e.manual_order("NIFTY FUT", "LONG", 4)
-    assert not ok and "KILL_SWITCH" in msg
-
-
-def test_entry_window_and_daily_limits(tmp_path):
-    e, clock = mk(tmp_path, max_trades_per_day=1)
-    clock.t = D0 + timedelta(minutes=2)          # 09:17 < 09:20
-    feed(e, clock, 24200.0, 1000)
-    assert e.manual_order("NIFTY FUT", "LONG", 4) == (False, "OUTSIDE_ENTRY_WINDOW")
-    clock.t = D0 + timedelta(minutes=30)
-    feed(e, clock, 24200.0, 1100)
-    assert e.manual_order("NIFTY FUT", "LONG", 4)[0]
-    feed(e, clock, 24179.0, 1200)                 # stopped out
-    assert e.manual_order("NIFTY FUT", "LONG", 4) == (False, "MAX_TRADES_PER_DAY")
-
-
-def test_auto_mode_trades_signal_on_bar_close(tmp_path):
-    e, clock = mk(tmp_path)
-    e.set_auto(True)
-    from app.strategies import SETUPS
-    fired = Signal("STACKED_IMBALANCE", "LONG", 24200, 24180, 24230, 24260, "t", "unit-test signal")
-    SETUPS["STACKED_IMBALANCE"], orig = (lambda bars, cfg: fired), SETUPS["STACKED_IMBALANCE"]
-    try:
-        feed(e, clock, 24200.0, 1000)
-        feed(e, clock, 24200.2, 1050)
-        clock.t = clock.t + timedelta(minutes=3)
-        feed(e, clock, 24200.4, 1100)              # first trade of the next bar closes the previous one
-    finally:
-        SETUPS["STACKED_IMBALANCE"] = orig
-    pos = e.store.positions()
-    assert pos and pos[0]["setup"] == "STACKED_IMBALANCE" and pos[0]["status"] == "OPEN"
-
-
-def test_bars_survive_restart(tmp_path):
-    e, clock = mk(tmp_path)
-    feed(e, clock, 24200.0, 1000)
-    feed(e, clock, 24201.0, 1100)
-    clock.t = clock.t + timedelta(minutes=3)
-    feed(e, clock, 24202.0, 1200)
-    e2 = Engine(e.s, e.store, clock=clock)
-    e2.set_instruments([NIFTY, STOCK])
-    assert e2.by_name["NIFTY FUT"].builders[3].closed_bars()
-
-
-def test_square_off(tmp_path):
-    e, clock = mk(tmp_path)
-    feed(e, clock, 24200.0, 1000)
-    e.manual_order("NIFTY FUT", "LONG", 4)
-    clock.t = datetime(2026, 12, 2, 15, 15, 1, tzinfo=IST)
-    e.housekeeping()
-    assert e.store.positions()[0]["exit_reason"] == "SQUARE_OFF"
-
-
-def test_preopen_volume_is_not_booked_as_a_trade(tmp_path):
-    e, clock = mk(tmp_path)
-    e.on_ticks([tick(D0 - timedelta(minutes=10), 24150.0, 0)])
-    e.on_ticks([tick(D0 - timedelta(minutes=7), 24180.0, 250_000)])     # pre-open auction volume
-    e.on_ticks([tick(D0 + timedelta(seconds=2), 24182.0, 250_100)])
-    b = e.by_name["NIFTY FUT"].builders[3].live
-    assert b.volume == 100 and b.open == 24182.0
-
-
-def test_kite_naive_timestamp_is_local_clock_converted_to_ist(monkeypatch):
-    import os, time
-    from datetime import datetime as dt
-    from app.feeds import parse_kite
-    monkeypatch.setenv("TZ", "UTC")
-    time.tzset()
-    try:
-        t = parse_kite({"instrument_token": 1, "last_price": 100.0, "volume_traded": 5,
-                        "exchange_timestamp": dt(2026, 12, 2, 5, 5, 45)})        # what kiteconnect yields in a UTC container
-        assert (t.ts.hour, t.ts.minute) == (10, 35) and t.ts.utcoffset() == timedelta(hours=5, minutes=30)
-    finally:
-        monkeypatch.delenv("TZ")
-        time.tzset()
-
-
-def test_old_mislabelled_records_are_repaired():
-    from app.backtest import fix_ts
-    bad = datetime(2026, 12, 2, 5, 5, 45, tzinfo=IST)
-    assert fix_ts(bad) == datetime(2026, 12, 2, 10, 35, 45, tzinfo=IST)
-    good = datetime(2026, 12, 2, 10, 35, 45, tzinfo=IST)
-    assert fix_ts(good) == good
-
-
-def test_warmup_rebuilds_bars_without_signals_or_orders(tmp_path):
-    e, clock = mk(tmp_path)
-    e.set_auto(True)
-    from app.strategies import SETUPS
-    fired = Signal("STACKED_IMBALANCE", "LONG", 24200, 24180, 24230, 24260, "t", "unit-test signal")
-    SETUPS["STACKED_IMBALANCE"], orig = (lambda bars, cfg: fired), SETUPS["STACKED_IMBALANCE"]
-    try:
-        ticks = [tick(D0 + timedelta(seconds=20 * k), 24200.0 + (k % 3), 1000 + 10 * k) for k in range(60)]   # 20 minutes
-        n = e.warmup(iter(ticks))
-    finally:
-        SETUPS["STACKED_IMBALANCE"] = orig
-    assert n == 60
-    assert len(e.by_name["NIFTY FUT"].builders[3].closed_bars()) >= 5
-    assert e.store.signals() == [] and e.store.positions() == []
-    assert not e.warming and e.clock is clock
+    st = e.universe.stocks["SIMA"]
+    play(e, clock, st.token, dip_and_reclaim(500.0))
+    assert not e.store.signals()
+    e.update_config({"direction": "long"})
+    assert e.setups["SIMA"].signals and not e.store.open_positions()      # replayed, shown, not traded

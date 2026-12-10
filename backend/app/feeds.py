@@ -1,28 +1,38 @@
 """Tick sources.
 
-* KiteFeed   — live Kite WebSocket in FULL mode (5-level depth, volume, OI). One connection for all instruments.
-* ReplayFeed — replays ticks recorded by TickRecorder (real data) at N× speed; the engine clock follows replay time.
-* SimFeed    — SIMULATED ticks for after-hours UI testing only. Never real data; the UI shows a SIMULATED banner.
+* KiteFeed — live Kite WebSocket. Stocks in QUOTE mode (LTP + cumulative volume), option legs of open trades in
+  FULL mode (5-level depth for paper fills and exits). One connection, up to Kite's 3000 instruments.
+* SimFeed  — SIMULATED ticks for after-hours UI testing only. Never real data; the UI shows a SIMULATED banner.
 """
 from __future__ import annotations
 
+import json
 import logging
 import random
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
 
 from .config import IST
-from .flow import Tick
-from .instruments import Inst
+from .instruments import Opt, Stock, Universe
 
 log = logging.getLogger("feeds")
 
 
+@dataclass
+class Tick:
+    token: int
+    ts: datetime
+    ltp: float
+    volume: float          # cumulative for the day
+    bid: float = 0.0
+    ask: float = 0.0
+
+
 def _ts(x):
-    """Kite's ticker builds timestamps with datetime.fromtimestamp(), i.e. NAIVE in the process's local clock
-    (UTC in the container). astimezone() interprets a naive value as local time, so this is correct for any TZ."""
+    """Kite builds timestamps with datetime.fromtimestamp(): NAIVE in the container's local clock (UTC).
+    astimezone() treats a naive value as local time, so this is right for any TZ."""
     if isinstance(x, datetime):
         return x.astimezone(IST)
     return datetime.now(IST)
@@ -30,18 +40,18 @@ def _ts(x):
 
 def parse_kite(raw: dict) -> Tick:
     d = raw.get("depth") or {}
-    bids = [(float(x["price"]), int(x["quantity"]), int(x.get("orders", 0))) for x in d.get("buy", []) if x.get("price")]
-    asks = [(float(x["price"]), int(x["quantity"]), int(x.get("orders", 0))) for x in d.get("sell", []) if x.get("price")]
-    return Tick(token=int(raw["instrument_token"]), ts=_ts(raw.get("exchange_timestamp") or raw.get("last_trade_time")),
-                ltp=float(raw.get("last_price") or 0), volume=int(raw.get("volume_traded") or 0), bids=bids, asks=asks,
-                total_buy_qty=int(raw.get("total_buy_quantity") or 0), total_sell_qty=int(raw.get("total_sell_quantity") or 0),
-                oi=int(raw.get("oi") or 0), last_qty=int(raw.get("last_traded_quantity") or 0))
+    bids = [x for x in d.get("buy", []) if x.get("price")]
+    asks = [x for x in d.get("sell", []) if x.get("price")]
+    return Tick(int(raw["instrument_token"]), _ts(raw.get("exchange_timestamp") or raw.get("last_trade_time")),
+                float(raw.get("last_price") or 0), float(raw.get("volume_traded") or 0),
+                float(bids[0]["price"]) if bids else 0.0, float(asks[0]["price"]) if asks else 0.0)
 
 
 class KiteFeed:
     def __init__(self, api_key, access_token, tokens, on_ticks, on_status):
         from kiteconnect import KiteTicker
-        self.tokens, self.on_ticks_cb, self.on_status = list(tokens), on_ticks, on_status
+        self.tokens, self.full, self.on_ticks_cb, self.on_status = list(tokens), set(), on_ticks, on_status
+        self.ws = None
         self.kws = KiteTicker(api_key, access_token, reconnect=True, reconnect_max_tries=300, reconnect_max_delay=30)
         self.kws.on_connect = self._connect
         self.kws.on_ticks = lambda ws, ticks: self.on_ticks_cb([parse_kite(t) for t in ticks])
@@ -51,9 +61,23 @@ class KiteFeed:
         self.kws.on_noreconnect = lambda ws: on_status("STOPPED", "reconnect attempts exhausted")
 
     def _connect(self, ws, resp):
+        self.ws = ws
         ws.subscribe(self.tokens)
-        ws.set_mode(ws.MODE_FULL, self.tokens)
-        self.on_status("STREAMING", f"{len(self.tokens)} instruments")
+        ws.set_mode(ws.MODE_QUOTE, self.tokens)
+        if self.full:
+            ws.subscribe(list(self.full))
+            ws.set_mode(ws.MODE_FULL, list(self.full))
+        self.on_status("STREAMING", f"{len(self.tokens)} stocks")
+
+    def add_full(self, token: int):
+        """Stream an option leg with depth (open trade)."""
+        self.full.add(token)
+        if self.ws:
+            try:
+                self.ws.subscribe([token])
+                self.ws.set_mode(self.ws.MODE_FULL, [token])
+            except Exception:
+                log.exception("subscribe %s", token)
 
     def start(self):
         self.kws.connect(threaded=True)
@@ -65,101 +89,67 @@ class KiteFeed:
             pass
 
 
-class ReplayFeed:
-    def __init__(self, root, day, speed, on_ticks, on_status):
-        self.root, self.day, self.speed, self.cb, self.on_status = Path(root), day, speed, on_ticks, on_status
-        self.now = datetime.now(IST)
-        self._stop = False
-
-    def clock(self):
-        return self.now
-
-    def _run(self):
-        from .backtest import iter_ticks
-        self.on_status("REPLAY", f"{self.day} at {self.speed:g}×")
-        t0 = w0 = None
-        n = 0
-        for t in iter_ticks(str(self.root.parent), self.day):
-            if self._stop:
-                return
-            if t0 is None:
-                t0, w0 = t.ts, time.time()
-            wait = (t.ts - t0).total_seconds() / self.speed - (time.time() - w0)
-            if wait > 0:
-                time.sleep(min(wait, 2))
-            self.now = t.ts
-            self.cb([t])
-            n += 1
-        self.on_status("REPLAY_DONE" if n else "ERROR", f"{self.day}: {n:,} ticks" if n else f"no recorded ticks for {self.day}")
-
-    def start(self):
-        threading.Thread(target=self._run, daemon=True, name="replay").start()
-
-    def stop(self):
-        self._stop = True
-
-
 class SimFeed:
-    """Random-walk book with occasional scripted absorption/initiative episodes so every panel has something to show.
-    Runs from 09:15 'sim time' at `speed`× real time. SIMULATED — not market data."""
+    """Random walk with scripted 'early drop then reclaim' and 'early pop then fade' days so the scanner and signals
+    have something to show. Runs from 09:15 sim time at `speed`× real time. SIMULATED — not market data."""
 
-    def __init__(self, insts, on_ticks, on_status, speed=20.0, seed=7):
-        self.insts, self.cb, self.on_status, self.speed = insts, on_ticks, on_status, speed
+    def __init__(self, universe: Universe, on_ticks, on_status, speed=30.0, seed=11):
+        self.u, self.cb, self.on_status, self.speed = universe, on_ticks, on_status, speed
         self.rng = random.Random(seed)
         self.now = datetime.now(IST).replace(hour=9, minute=15, second=0, microsecond=0)
         self._stop = False
-        base = {"FUT": 24200.0}
-        self.state = {i.token: {"px": (base["FUT"] if "NIFTY FUT" == i.name else 52000.0 if i.kind == "FUT" else 1000.0 + 300 * k),
-                                "vol": 0, "oi": 10_000_000 if i.kind == "FUT" else 0, "mode": 0, "left": 0}
-                      for k, i in enumerate(insts)}
+        self.full: set[int] = set()
+        self.state = {}
+        for k, s in enumerate(universe.stocks.values()):
+            pattern = ("dip", "pop", "drift")[k % 3]
+            self.state[s.token] = {"px": 500.0 + 250 * k, "vol": 0.0, "pattern": pattern, "o": 500.0 + 250 * k}
 
     def clock(self):
         return self.now
 
-    def _step(self, inst):
-        s, r, tick = self.state[inst.token], self.rng, inst.tick_size
-        step = inst.row / 5
-        if s["left"] <= 0:
-            s["mode"] = r.choice([0, 0, 0, 1, -1, 2, -2])   # 0 drift, ±1 trend, ±2 absorption episode
-            s["left"] = r.randint(80, 300)
-        s["left"] -= 1
-        m = s["mode"]
-        bias = {0: 0, 1: 0.12, -1: -0.12, 2: -0.05, -2: 0.05}[m]
-        move = r.choice([-1, 0, 1]) + (1 if r.random() < abs(bias) else 0) * (1 if bias > 0 else -1)
-        if m == 2 and s.get("floor") is None:
-            s["floor"] = s["px"] - 2 * inst.row
-        if m == -2 and s.get("cap") is None:
-            s["cap"] = s["px"] + 2 * inst.row
-        if m != 2:
-            s["floor"] = None
-        if m != -2:
-            s["cap"] = None
-        px = round(round((s["px"] + move * step) / tick) * tick, 2)
-        if s.get("floor") is not None:
-            px = max(px, s["floor"])
-        if s.get("cap") is not None:
-            px = min(px, s["cap"])
-        s["px"] = px
-        q = r.randint(1, 8) * (inst.lot_size if inst.kind == "FUT" else 25)
-        if m in (2, -2) and r.random() < 0.5:
-            q *= 3
-        s["vol"] += q
-        s["oi"] += r.randint(-300, 300) * (1 if inst.kind == "FUT" else 0)
-        spread = tick if inst.kind == "EQ" else max(tick, round(inst.row / 10 / tick) * tick)
-        bid, ask = (px, px + spread) if move <= 0 else (px - spread, px)   # trade prints at the bid or the ask
-        bid, ask = round(round(bid / tick) * tick, 2), round(round(ask / tick) * tick, 2)
-        big = 6 if m in (2, -2) else 1
-        bids = [(round(bid - k * tick * 2, 2), r.randint(1, 20) * 75 * (big if k == 0 and m == 2 else 1), r.randint(1, 30)) for k in range(5)]
-        asks = [(round(ask + k * tick * 2, 2), r.randint(1, 20) * 75 * (big if k == 0 and m == -2 else 1), r.randint(1, 30)) for k in range(5)]
-        return Tick(inst.token, self.now, px, s["vol"], bids, asks, sum(b[1] for b in bids) * 40, sum(a[1] for a in asks) * 40, s["oi"], q)
+    def add_full(self, token):
+        self.full.add(token)
+
+    def quote(self, token):
+        """SIMULATED option quote (intrinsic + 2% of spot), only for FEED=sim."""
+        for s in self.u.stocks.values():
+            for o in s.options:
+                if o.token == token:
+                    spot = self.state[s.token]["px"]
+                    intrinsic = max(spot - o.strike, 0) if o.kind == "CE" else max(o.strike - spot, 0)
+                    p = round(intrinsic + spot * 0.02, 2)
+                    return (p - 0.1, p + 0.1, p)
+        return (0.0, 0.0, 0.0)
+
+    def _target(self, st, mins):
+        o = st["o"]
+        if st["pattern"] == "dip":
+            return o * (1 - 0.022 * min(mins, 25) / 25) if mins < 25 else o * (0.978 + 0.03 * min(mins - 25, 90) / 90)
+        if st["pattern"] == "pop":
+            return o * (1 + 0.022 * min(mins, 25) / 25) if mins < 25 else o * (1.022 - 0.03 * min(mins - 25, 90) / 90)
+        return o
 
     def _run(self):
         self.on_status("SIMULATED", f"{self.speed:g}× synthetic ticks — not market data")
         end = self.now.replace(hour=15, minute=30)
+        opts = {o.token: (o, s) for s in self.u.stocks.values() for o in s.options}
         while not self._stop and self.now < end:
-            self.now += timedelta(seconds=1)
-            self.cb([self._step(i) for i in self.insts])
-            time.sleep(1 / self.speed)
+            self.now += timedelta(seconds=5)
+            mins = (self.now - self.now.replace(hour=9, minute=15)).total_seconds() / 60
+            ticks = []
+            for s in self.u.stocks.values():
+                st = self.state[s.token]
+                tgt = self._target(st, mins)
+                st["px"] = max(1.0, st["px"] + (tgt - st["px"]) * 0.08 + self.rng.gauss(0, st["o"] * 0.0006))
+                st["vol"] += self.rng.randint(200, 2000) * (3 if mins < 30 else 1)
+                px = round(round(st["px"] / s.tick_size) * s.tick_size, 2)
+                ticks.append(Tick(s.token, self.now, px, st["vol"], px - s.tick_size, px + s.tick_size))
+            for tok in list(self.full):
+                if tok in opts:
+                    bid, ask, prem = self.quote(tok)
+                    ticks.append(Tick(tok, self.now, prem, 0, bid, ask))
+            self.cb(ticks)
+            time.sleep(5 / self.speed)
         self.on_status("SIM_DONE", "session ended")
 
     def start(self):
@@ -169,12 +159,28 @@ class SimFeed:
         self._stop = True
 
 
+def sim_universe() -> Universe:
+    """SIMULATED stocks and option chains for FEED=sim and tests (exchange SIM, not real contract specs)."""
+    today = datetime.now(IST).date()
+    exp = (today + timedelta(days=20)).isoformat()
+    stocks = {}
+    for k, name in enumerate(["SIMA", "SIMB", "SIMC", "SIMD", "SIME", "SIMF"]):
+        px = 500.0 + 250 * k
+        step = 10.0 if px < 1000 else 20.0
+        opts = []
+        for j in range(-10, 11):
+            K = round(px / step) * step + j * step
+            for kind in ("CE", "PE"):
+                opts.append(Opt(f"{name}{int(K)}{kind}", 800000 + k * 100 + (j + 10) * 2 + (kind == "PE"), exp, K, kind, 500, 0.05))
+        stocks[name] = Stock(name, 900001 + k, 0.05, 500, opts)
+    return Universe(stocks, today.isoformat())
+
+
 def nta_token(url: str) -> str | None:
     """Read today's Kite access token from nse-trading-agent's database (read-only)."""
     if not url:
         return None
     from sqlalchemy import create_engine, text
-    import json
     eng = create_engine(url, pool_pre_ping=True)
     with eng.connect() as c:
         row = c.execute(text("SELECT value FROM kv WHERE key='kite_session'")).fetchone()
@@ -185,11 +191,3 @@ def nta_token(url: str) -> str | None:
     if v.get("valid_for") == datetime.now(IST).date().isoformat():
         return v.get("access_token")
     return None
-
-
-def sim_instruments():
-    """SIMULATED instruments for FEED=sim and tests (exchange SIM, not real contract specs)."""
-    return [Inst("NIFTY FUT", 900001, "SIM", "NIFTY-SIM", "FUT", 50, 0.1, 5.0),
-            Inst("BANKNIFTY FUT", 900002, "SIM", "BANKNIFTY-SIM", "FUT", 30, 0.2, 10.0),
-            Inst("RELIANCE", 900003, "SIM", "RELIANCE-SIM", "EQ", 1, 0.1, 0.5),
-            Inst("HDFCBANK", 900004, "SIM", "HDFCBANK-SIM", "EQ", 1, 0.1, 0.5)]

@@ -1,496 +1,429 @@
-'use strict';
-// OrderFlow footprint UI — plain JS, canvas rendering, one WebSocket. Data values are always set as text, never HTML.
-const $ = (s) => document.querySelector(s);
-const el = (tag, attrs = {}, ...kids) => {
-  const n = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === 'class') n.className = v; else if (k === 'text') n.textContent = v;
-    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v);
-  }
-  for (const c of kids) if (c != null) n.append(c);
-  return n;
-};
-const C = { bg: '#0E1116', grid: '#1A2029', cell: '#1A1F27', buyImb: '#1F4E8C', sellImb: '#8A4316', zone: 'rgba(58,46,92,.55)',
-  fg: '#E6E9EE', muted: '#9AA4B2', buy: '#4C9AFF', buyT: '#7DB4FF', sell: '#FF8A3D', sellT: '#FFB070', zoneT: '#B9A6FF', axis: '#2E3641' };
-const fmt = (n, d = 2) => n == null ? '—' : Number(n).toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d });
-const fmtI = (n) => n == null ? '—' : Math.round(n).toLocaleString('en-IN');
-const fmtK = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(0) + 'k' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
-const sgn = (n) => (n > 0 ? '+' : '') + fmtI(n);
-const hhmm = (iso) => iso ? iso.slice(11, 16) : '';
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const INR = v => v == null || isNaN(v) ? "—" : (v < 0 ? "−₹" : "₹") + Math.abs(Math.round(v)).toLocaleString("en-IN");
+const SINR = v => v == null || isNaN(v) ? "—" : (v > 0 ? "+" : "") + INR(v);
+const N = (v, d = 2) => v == null || isNaN(v) ? "—" : (+v).toLocaleString("en-IN", {minimumFractionDigits: d, maximumFractionDigits: d});
+const P = (v, d = 2) => v == null || isNaN(v) ? "—" : (v > 0 ? "+" : "") + (+v).toFixed(d) + "%";
+const cls = v => v > 0 ? "up" : v < 0 ? "dn" : "";
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const td = (v, c = "") => `<td class="${c}">${v}</td>`;
 
-const S = { sym: '', tf: 3, bars: [], live: null, snap: null, status: null, ws: null, follow: true, center: null,
-  colW: 112, rowH: 18, scroll: 0, dirty: true, hover: null, instruments: [] };
-
-// ---------- auth ----------
+function toast(msg, ms = 3500) {
+  const t = $("#toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = "none", ms);
+}
 async function api(path, opts = {}) {
-  const r = await fetch(path, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, ...opts });
-  if (r.status === 401) { showLogin(); throw new Error('login required'); }
-  const j = await r.json().catch(() => ({}));
+  const r = await fetch(path, {credentials: "same-origin", headers: {"content-type": "application/json"}, ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined});
+  if (r.status === 401) { showLogin(); throw new Error("login required"); }
+  const j = r.headers.get("content-type")?.includes("json") ? await r.json() : await r.text();
   if (!r.ok) throw new Error(j.detail || r.statusText);
   return j;
 }
-function showLogin() { $('#login').hidden = false; $('#app').hidden = true; }
-$('#loginForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const f = new FormData(e.target);
-  try { await api('/api/login', { method: 'POST', body: JSON.stringify({ username: f.get('username'), password: f.get('password') }) }); start(); }
-  catch (err) { $('#loginErr').textContent = err.message; }
+
+// ---------- login ----------
+function showLogin() { $("#app").style.display = "none"; $("#login").style.display = "block"; }
+$("#lbtn").onclick = async () => {
+  try { await api("/api/login", {method: "POST", body: {username: $("#lu").value, password: $("#lp").value}}); start(); }
+  catch (e) { $("#lerr").textContent = e.message; }
+};
+$("#lp").addEventListener("keydown", e => { if (e.key === "Enter") $("#lbtn").click(); });
+
+// ---------- tabs ----------
+let tab = "live";
+$$("nav.tabs button").forEach(b => b.onclick = () => {
+  tab = b.dataset.t;
+  $$("nav.tabs button").forEach(x => x.classList.toggle("on", x === b));
+  $$("section.tab").forEach(s => s.classList.toggle("on", s.id === "t-" + tab));
+  if (tab === "trades") loadJournal();
+  if (tab === "bt") { loadHistory(); loadRuns(); }
+  if (tab === "cfg") loadCfg();
+  if (tab === "live") drawChart();
 });
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), 3500); }
 
-// ---------- boot ----------
-async function start() {
-  const me = await api('/api/me');
-  if (me.auth && !me.authed) return showLogin();
-  $('#login').hidden = true; $('#app').hidden = false;
-  const st = await api('/api/status');
-  S.instruments = st.instruments;
-  buildControls(st);
-  renderStatus(st);
-  connect();
-  loadJournal();
-  setInterval(loadJournal, 30000);
-  loadPnl(); setInterval(loadPnl, 30000);
-}
-
-function buildControls(st) {
-  const sel = $('#sym');
-  sel.replaceChildren(...st.instruments.map((i) => el('option', { value: i.name, text: i.name })));
-  S.sym = S.sym || localStorage.getItem('fp_sym') || (st.instruments[0] || {}).name || '';
-  if (!st.instruments.find((i) => i.name === S.sym) && st.instruments[0]) S.sym = st.instruments[0].name;
-  sel.value = S.sym;
-  sel.onchange = () => { S.sym = sel.value; localStorage.setItem('fp_sym', S.sym); resub(); };
-  const tfs = [1, 3, 5, 15];
-  S.tf = +(localStorage.getItem('fp_tf') || 3);
-  $('#tfs').replaceChildren(...tfs.map((tf) => el('button', { text: tf + 'm', class: tf === S.tf ? 'on' : '',
-    onclick: (e) => { S.tf = tf; localStorage.setItem('fp_tf', tf); [...$('#tfs').children].forEach((b) => b.classList.remove('on')); e.target.classList.add('on'); resub(); } })));
-}
-
-function resub() {
-  S.bars = []; S.live = null; S.follow = true; S.scroll = 0; S.dirty = true;
-  if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify({ sym: S.sym, tf: S.tf }));
-}
-
-// ---------- websocket ----------
+// ---------- live push ----------
+let ws, sym = localStorage.getItem("sym") || "", last = {};
 function connect() {
-  if (!S.sym && S.instruments.length === 0) { setTimeout(async () => { const st = await api('/api/status'); S.instruments = st.instruments; buildControls(st); renderStatus(st); connect(); }, 3000); return; }
-  const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?sym=${encodeURIComponent(S.sym)}&tf=${S.tf}`;
-  const ws = new WebSocket(url);
-  S.ws = ws;
-  ws.onmessage = (m) => {
-    const d = JSON.parse(m.data);
-    if (d.type === 'init') { S.bars = d.snap.bars || []; }
-    const snap = d.snap || {};
-    if (snap.sym && snap.sym !== S.sym) return;
-    if (snap.bars && d.type !== 'init') mergeBars(snap.bars);
-    S.live = snap.live; S.snap = snap; S.dirty = true;
-    renderTop(snap); renderDepth(snap);
-    if (d.status) renderStatus(d.status);
-  };
-  ws.onclose = (e) => { if (e.code === 4401) return showLogin(); $('#feed').textContent = 'reconnecting…'; setTimeout(connect, 1500); };
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws?sym=${encodeURIComponent(sym)}`);
+  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.type === "update") onUpdate(m); };
+  ws.onclose = e => { if (e.code === 4401) return showLogin(); setTimeout(connect, 2000); };
 }
-function mergeBars(nb) {
-  const idx = new Map(S.bars.map((b, i) => [b.t, i]));
-  for (const b of nb) { if (idx.has(b.t)) S.bars[idx.get(b.t)] = b; else S.bars.push(b); }
-  S.bars.sort((a, b) => (a.t < b.t ? -1 : 1));
-  if (S.bars.length > 400) S.bars.splice(0, S.bars.length - 400);
+function onUpdate(m) {
+  last = m;
+  renderStatus(m.status);
+  renderScanner(m.scanner);
+  if (m.chart) { chartData = m.chart; if (tab === "live") drawChart(); }
 }
 
-// ---------- side panels ----------
-function renderTop(s) {
-  $('#ltp').textContent = s.ltp != null ? fmt(s.ltp) : '—';
-  $('#ltpTime').textContent = s.ts ? s.ts.slice(11, 19) : '';
-  const inst = S.instruments.find((i) => i.name === S.sym);
-  if (inst) {
-    $('#rowInfo').textContent = `Row ${inst.row} · ${inst.kind === 'FUT' ? 'lot ' + inst.lot_size + ' · ' + inst.tradingsymbol : 'NSE cash'}`;
-    $('#stopPts').textContent = `= ${fmt(+$('#stopRows').value * inst.row)} pts`;
-  }
+function renderStatus(s) {
+  const f = $("#feed"), st = s.feed.state;
+  const good = ["STREAMING", "SIMULATED"].includes(st), warn = ["WARMING_UP", "LOADING_INSTRUMENTS", "RECONNECTING", "STARTING"].includes(st);
+  f.querySelector(".dot").className = "dot " + (good ? "ok" : warn ? "warn" : "bad");
+  f.querySelector("span:last-child").textContent = st.replaceAll("_", " ").toLowerCase() + (s.feed.note ? " · " + s.feed.note : "");
+  f.title = s.feed.note || "";
+  $("#clock").textContent = s.now.slice(11, 19) + " IST · " + s.stocks + " stocks · " + s.tf + "m";
+  $("#simBanner").style.display = s.simulated ? "block" : "none";
+  $("#killBanner").style.display = s.killed ? "block" : "none";
+  $("#kill").style.display = s.killed ? "none" : "";
+  $("#resume").style.display = s.killed ? "" : "none";
+  $$("#modeSeg button").forEach(b => b.classList.toggle("on", b.dataset.m === s.mode));
+  $('#modeSeg button[data-m="live"]').style.cssText = s.mode === "live" ? "background:var(--live)" : "";
+  $("#auto").checked = !!s.auto;
+  const d = s.day, tot = d.realised + d.unrealised;
+  const p = $("#pnl"); p.textContent = `Day ${SINR(tot)}`; p.className = "pill " + (tot > 0 ? "ok" : tot < 0 ? "bad" : "");
+  $("#dayKpis").innerHTML = [
+    ["Realised", SINR(d.realised), cls(d.realised)], ["Open P&L", SINR(d.unrealised), cls(d.unrealised)],
+    ["Trades", d.trades, ""], ["Capital in use", INR(d.margin_used) + " / " + INR(d.capital), ""],
+  ].map(([l, v, c]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div></div>`).join("");
+  $("#dayNote").innerHTML = `Mode <b>${s.mode.toUpperCase()}</b> · trades with <b>${s.instrument === "OPT" ? "ATM options" : "equity (MIS)"}</b> · entries ${s.entry_window[0]}–${s.entry_window[1]} · square-off ${s.square_off}` +
+    (s.auto ? " · <b>auto-trade on</b>" : " · manual: take or skip each signal") + (s.warming ? " · <span class='warn'>warming up from today's candles</span>" : "");
+  // signals
+  const sigs = s.signals || [];
+  $("#sigs").innerHTML = sigs.length ? sigs.slice(0, 25).map(g => {
+    const pend = g.status === "PENDING";
+    return `<div class="s"><span class="tag ${g.side.toLowerCase()}">${g.side}</span><b class="click" data-sym="${esc(g.sym)}" style="cursor:pointer">${esc(g.sym)}</b>
+      <span class="mut">${g.at.slice(11, 16)}</span><span>@ ${N(g.entry)}</span><span class="mut">stop ${N(g.stop)} (${N(g.stop_pct)}%)</span>
+      <span class="mut">${esc(g.reason)}</span><span class="spacer"></span>
+      ${pend ? `<button class="small primary" data-take="${g.id}">Take</button><button class="small" data-skip="${g.id}">Skip</button>` : `<span class="tag">${esc(g.status)}</span>`}</div>`;
+  }).join("") : `<div class="empty">No signals yet today</div>`;
+  // open
+  $("#openT tbody").innerHTML = s.open.length ? s.open.map(p => `<tr class="click" data-sym="${esc(p.sym)}">${td(esc(p.sym), "l")}
+    ${td(`<span class="tag ${p.side.toLowerCase()}">${p.side}</span>`, "l")}${td(`<span class="tag ${p.instrument.toLowerCase()}">${p.instrument === "OPT" ? esc(p.tradingsymbol) : "EQ"}</span>${p.mode === "live" ? ' <span class="tag" style="color:var(--live)">LIVE</span>' : ""}`, "l")}
+    ${td(p.qty, "num")}${td(N(p.entry_px), "num")}${td(N(p.spot), "num")}${td(N(p.stop), "num")}${td(N(p.r_now), "num " + cls(p.r_now))}
+    ${td(SINR(p.mark), "num " + cls(p.mark))}${td(p.status === "OPEN" ? `<button class="small" data-exit="${p.id}">Exit</button>` : esc(p.status))}</tr>`).join("")
+    : `<tr><td colspan="10" class="empty">No open positions</td></tr>`;
+  const c = s.closed_today || [];
+  $("#closedT tbody").innerHTML = c.length ? c.map(p => `<tr>${td(esc(p.sym), "l")}${td(p.side, "l")}${td(p.instrument, "l")}${td(N(p.entry_px), "num")}
+    ${td(N(p.exit_px), "num")}${td(esc(p.exit_reason), "l")}${td(SINR(p.pnl), "num " + cls(p.pnl))}</tr>`).join("") : `<tr><td colspan="7" class="empty">None</td></tr>`;
+}
+document.addEventListener("click", async e => {
+  const t = e.target.closest("[data-take],[data-skip],[data-exit],[data-sym]");
+  if (!t) return;
+  try {
+    if (t.dataset.take) { const r = await api(`/api/signals/${t.dataset.take}/take`, {method: "POST"}); toast(r.message); }
+    else if (t.dataset.skip) await api(`/api/signals/${t.dataset.skip}/skip`, {method: "POST"});
+    else if (t.dataset.exit) { if (confirm("Exit this position now?")) await api(`/api/positions/${t.dataset.exit}/exit`, {method: "POST"}); }
+    else if (t.dataset.sym) selectSym(t.dataset.sym);
+  } catch (err) { toast(err.message); }
+});
+function selectSym(s) {
+  sym = s; localStorage.setItem("sym", s);
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({sym}));
+  $$("#scan tbody tr").forEach(r => r.classList.toggle("sel", r.dataset.sym === s));
+  if (tab !== "live") $('nav.tabs button[data-t="live"]').click();
 }
 
-function renderDepth(s) {
-  const asks = (s.asks || []).slice(0, 5).reverse(), bids = (s.bids || []).slice(0, 5);
-  const mx = Math.max(1, ...asks.map((a) => a[1]), ...bids.map((b) => b[1]));
-  const row = (lv, side) => el('div', { class: 'depthrow mono' },
-    el('div', { class: 'fill', style: `width:${(lv[1] / mx * 100).toFixed(0)}%;background:${side === 'a' ? '#3A2414' : '#14273F'}` }),
-    el('span', { class: side === 'a' ? 'sellc' : 'buyc', text: fmt(lv[0]) }), el('span', { text: fmtI(lv[1]) + (lv[2] ? ` · ${lv[2]}` : '') }));
-  const spread = asks.length && bids.length ? fmt(s.asks[0][0] - s.bids[0][0]) : '—';
-  $('#depth').replaceChildren(...asks.map((a) => row(a, 'a')), el('div', { class: 'spread mono', text: `Spread ${spread}` }), ...bids.map((b) => row(b, 'b')));
-  $('#tbq').textContent = fmtI(s.tbq); $('#tsq').textContent = fmtI(s.tsq);
-  const tot = (s.tbq || 0) + (s.tsq || 0);
-  $('#tbqBar').style.width = tot ? (s.tbq / tot * 100).toFixed(1) + '%' : '50%';
+function renderScanner(rows) {
+  const only = $("#onlyActive").checked;
+  const r = only ? rows.filter(x => x.active) : rows;
+  $("#scanCount").textContent = `${r.length} / ${rows.length}`;
+  $("#scan tbody").innerHTML = r.length ? r.map(x => `<tr class="click ${x.sym === sym ? "sel" : ""}" data-sym="${esc(x.sym)}">
+    ${td(`<b>${esc(x.sym)}</b>`, "l")}${td(N(x.ltp), "num")}${td(P(x.chg_pct), "num " + cls(x.chg_pct))}
+    ${td(N(x.early_drop_pct) + "%", "num dn")}${td(N(x.early_rise_pct) + "%", "num up")}${td(N(x.poc), "num")}
+    ${td(P(x.vs_poc_pct), "num " + cls(x.vs_poc_pct))}${td(esc(x.long), "l " + (x.long.startsWith("SIGNAL") ? "up" : "mut"))}
+    ${td(esc(x.short), "l " + (x.short.startsWith("SIGNAL") ? "dn" : "mut"))}</tr>`).join("")
+    : `<tr><td colspan="9" class="empty">${rows.length ? "No stock has an early move yet" : "Waiting for candles"}</td></tr>`;
 }
+$("#onlyActive").onchange = () => last.scanner && renderScanner(last.scanner);
 
-function renderStatus(st) {
-  S.status = st;
-  if (st.instruments && st.instruments.length && st.instruments.length !== S.instruments.length) { S.instruments = st.instruments; buildControls(st); resub(); }
-  const f = st.feed || {};
-  const pill = $('#feed');
-  pill.textContent = (f.state || '').replaceAll('_', ' ').toLowerCase();
-  pill.className = 'pill ' + (['STREAMING', 'REPLAY', 'SIMULATED'].includes(f.state) ? 'ok' : 'warn');
-  $('#mPaper').classList.toggle('on', st.mode === 'paper');
-  $('#mLive').classList.toggle('on', st.mode === 'live');
-  $('#auto').checked = !!st.auto;
-  const tag = $('#modeTag'); tag.textContent = st.mode.toUpperCase(); tag.className = 'tag ' + st.mode;
-  const b = $('#banner');
-  let msg = '', live = false;
-  if (st.killed) msg = 'Kill switch active for today — entries blocked. ';
-  if (f.state === 'SIMULATED') msg += 'SIMULATED FEED — synthetic ticks for testing the screen, not market data. ';
-  if (f.state === 'WAITING_FOR_KITE_LOGIN') msg += 'Waiting for today\'s Kite login (log in once in the trading agent). ';
-  if (f.state && f.state.startsWith('REPLAY')) msg += `Replay of recorded ticks: ${f.note}. `;
-  if (st.mode === 'live') { msg += 'LIVE MODE — orders go to Zerodha. '; live = true; }
-  if (st.auto) msg += st.mode === 'live' ? 'Auto-trade is ON with real orders.' : 'Auto-trade is ON (paper).';
-  b.textContent = msg; b.hidden = !msg; b.classList.toggle('live', live);
-  if (st.killed) { const r = el('button', { class: 'btn sm', text: 'Resume entries', onclick: async () => { await api('/api/resume', { method: 'POST' }); toast('Entries resumed'); } }); b.append(' ', r); }
-  renderSignals(st.signals || []);
-  renderPositions(st);
-  const rk = st.risk || {};
-  $('#sizeNote').textContent = `Sizing: ₹${fmtI(rk.risk_per_trade)} risk per trade at the stop · daily loss limit ₹${fmtI(rk.max_daily_loss)} · max ${rk.max_open_positions} open · entries ${rk.no_entries_before}–${rk.no_entries_after}`;
-}
-
-function levels(s) {
-  return el('div', { class: 'lv mono' }, ...[['Entry ref', s.ref], ['Stop', s.stop], ['T1', s.t1], ['T2', s.t2]].map(([k, v]) => el('div', {}, el('span', { text: k }), fmt(v))));
-}
-function renderSignals(sigs) {
-  const pend = sigs.filter((s) => s.status === 'PENDING');
-  alertNew(pend);
-  $('#sigCount').textContent = pend.length ? `${pend.length} active` : 'none active';
-  const box = $('#signals');
-  const items = sigs.slice(0, 8).map((s) => {
-    const card = el('div', { class: 'sig' + (s.status === 'PENDING' ? ' pending' : '') },
-      el('div', { class: 'top' }, el('b', { text: `${s.sym} · ${s.setup.replaceAll('_', ' ').toLowerCase()}` }),
-        el('span', { class: 'tag ' + s.side.toLowerCase(), text: s.side })),
-      el('div', { class: 'small', style: 'color:#C3CAD4', text: s.reason }),
-      levels(s),
-      el('div', { class: 'row-between small muted' }, el('span', { class: 'mono', text: `${hhmm(s.ts)} · ${s.tf}m${s.oi_context ? ' · ' + s.oi_context.replace('_', ' ').toLowerCase() : ''}` }),
-        el('span', { text: s.status.replace('BLOCKED:', 'blocked: ').replaceAll('_', ' ').toLowerCase() })));
-    if (s.status === 'PENDING') {
-      card.append(el('div', { class: 'row2' },
-        el('button', { class: 'btn sm ' + (s.side === 'LONG' ? 'buy' : 'sell'), text: `Take ${s.side.toLowerCase()}`, onclick: async () => {
-          try { const r = await api(`/api/signals/${s.id}/take`, { method: 'POST' }); toast(r.message); } catch (e) { toast(e.message); } } }),
-        el('button', { class: 'btn sm', text: 'Skip', onclick: () => api(`/api/signals/${s.id}/skip`, { method: 'POST' }) })));
-    }
-    return card;
-  });
-  box.replaceChildren(...(items.length ? items : [el('p', { class: 'muted small', text: 'No signals yet today. They appear here when a setup completes on a closed bar.' })]));
-}
-
-function renderPositions(st) {
-  const pos = st.positions || [];
-  const tot = (st.pnl.realised || 0) + (st.pnl.unrealised || 0);
-  const p = $('#pnl'); p.textContent = `₹${sgn(tot)}`; p.style.color = tot >= 0 ? C.buyT : C.sellT;
-  const items = pos.map((x) => el('div', { class: 'pos' },
-    el('div', {}, el('b', { text: `${x.sym} ` }), el('span', { class: 'tag ' + x.side.toLowerCase(), text: x.side }), ' ',
-      el('span', { class: 'tag ' + x.mode, text: x.mode.toUpperCase() })),
-    el('b', { class: 'mono', style: `color:${x.upnl >= 0 ? C.buyT : C.sellT}`, text: `₹${sgn(x.upnl)}` }),
-    el('div', { class: 'small muted mono', text: `${x.open_units} @ ${fmt(x.entry)} · SL ${fmt(x.stop)} · T1 ${fmt(x.t1)}${x.t1_done ? ' ✓' : ''} · T2 ${fmt(x.t2)} · ${x.status.toLowerCase()}` }),
-    el('button', { class: 'btn sm', text: 'Exit', onclick: async () => { try { await api(`/api/positions/${x.id}/exit`, { method: 'POST' }); } catch (e) { toast(e.message); } } })));
-  $('#positions').replaceChildren(...(items.length ? items : [el('p', { class: 'muted small', text: `No open positions. Realised today ₹${sgn(st.pnl.realised)}.` })]));
-}
-
-// ---------- controls ----------
-$('#mPaper').onclick = async () => { try { await api('/api/mode', { method: 'POST', body: JSON.stringify({ mode: 'paper' }) }); toast('Paper mode'); } catch (e) { toast(e.message); } };
-$('#mLive').onclick = () => {
-  const rk = (S.status || {}).risk || {};
-  $('#riskList').replaceChildren(...[`Risk per trade ₹${fmtI(rk.risk_per_trade)} (position size from stop distance)`, `Daily loss limit ₹${fmtI(rk.max_daily_loss)}`,
-    `Max ${rk.max_open_positions} open positions, ${rk.max_trades_per_day} trades/day`, `Square-off at ${rk.square_off_at}; kill switch flattens everything`,
-    'Exchange-side stop-limit order placed after every fill'].map((t) => el('li', { text: t })));
-  $('#liveConfirm').value = ''; $('#liveErr').textContent = '';
-  $('#liveDlg').showModal();
-};
-$('#liveGo').onclick = async (e) => {
-  e.preventDefault();
-  try { await api('/api/mode', { method: 'POST', body: JSON.stringify({ mode: 'live', confirm: $('#liveConfirm').value }) }); $('#liveDlg').close(); toast('LIVE mode on'); }
-  catch (err) { $('#liveErr').textContent = err.message; }
-};
-$('#auto').onchange = async (e) => {
-  const on = e.target.checked;
-  if (on && (S.status || {}).mode === 'live' && !window.confirm('Auto-trade in LIVE mode places real orders on every signal. Continue?')) { e.target.checked = false; return; }
-  try { await api('/api/auto', { method: 'POST', body: JSON.stringify({ on }) }); toast(on ? 'Auto-trade on' : 'Auto-trade off'); } catch (err) { toast(err.message); }
-};
-const order = (side) => async () => {
-  try { const r = await api('/api/order', { method: 'POST', body: JSON.stringify({ sym: S.sym, side, stop_rows: +$('#stopRows').value }) }); toast(r.message); }
+// mode / auto / kill
+$$("#modeSeg button").forEach(b => b.onclick = async () => {
+  if (b.dataset.m === "live") { $("#liveModal").style.display = "flex"; $("#liveTxt").value = ""; $("#liveTxt").focus(); return; }
+  try { await api("/api/mode", {method: "POST", body: {mode: "paper"}}); toast("Paper mode"); } catch (e) { toast(e.message); }
+});
+$("#liveNo").onclick = () => $("#liveModal").style.display = "none";
+$("#liveYes").onclick = async () => {
+  try { await api("/api/mode", {method: "POST", body: {mode: "live", confirm: $("#liveTxt").value}}); toast("LIVE trading on"); $("#liveModal").style.display = "none"; }
   catch (e) { toast(e.message); }
 };
-$('#buyBtn').onclick = order('LONG'); $('#sellBtn').onclick = order('SHORT');
-$('#killBtn').onclick = async () => { const r = await api('/api/kill', { method: 'POST' }); toast(`Kill switch: ${r.closed} position(s) closed, paper mode, entries blocked`); };
-$('#stopRows').oninput = () => S.snap && renderTop(S.snap);
-document.querySelectorAll('.tabs button').forEach((b) => b.onclick = () => {
-  document.querySelectorAll('.tabs button').forEach((x) => x.setAttribute('aria-selected', x === b));
-  document.querySelectorAll('.tabpane').forEach((p) => (p.hidden = p.id !== 'tab-' + b.dataset.tab));
-  const t = b.dataset.tab;
-  if (t === 'pnl') loadPnl(); else if (t === 'backtest') loadBacktest(); else if (t !== 'rules') loadJournal();
-});
+$("#auto").onchange = async e => { try { await api("/api/auto", {method: "POST", body: {on: e.target.checked}}); } catch (err) { toast(err.message); } };
+$("#kill").onclick = async () => { if (!confirm("Kill switch: exit every open position, switch to paper and block entries for today?")) return;
+  const r = await api("/api/kill", {method: "POST"}); toast(`Kill switch on — ${r.closed} position(s) exiting`); };
+$("#resume").onclick = async () => { await api("/api/resume", {method: "POST"}); toast("Entries allowed again"); };
 
-async function loadJournal() {
-  let j; try { j = await api('/api/journal'); } catch { return; }
-  const th = (...h) => el('tr', {}, ...h.map((x) => el('th', { text: x })));
-  const stats = el('table', {}, el('thead', {}, th('Setup', 'Mode', 'Trades', 'Win rate', 'Avg R', 'Profit factor', 'P&L ₹')),
-    el('tbody', {}, ...(j.stats.length ? j.stats.map((s) => el('tr', {}, ...[s.setup.replaceAll('_', ' ').toLowerCase(), s.mode, s.trades, s.win_rate + '%', s.avg_r ?? '—', s.profit_factor ?? '—', sgn(s.pnl)].map((v) => el('td', { text: String(v) }))))
-      : [el('tr', {}, el('td', { colspan: 7, class: 'muted', text: 'No closed trades yet. Hit rates build up from paper and live trades.' }))])));
-  const trades = el('table', {}, el('thead', {}, th('Day', 'Instrument', 'Setup', 'Side', 'Mode', 'Units', 'Entry', 'Exit', 'Reason', 'P&L ₹')),
-    el('tbody', {}, ...j.trades.slice(0, 100).map((t) => el('tr', {}, ...[t.day, t.sym, t.setup.replaceAll('_', ' ').toLowerCase(), t.side, t.mode, t.units, fmt(t.entry), fmt(t.exit_px), (t.exit_reason || '').toLowerCase(), sgn(t.pnl)].map((v) => el('td', { text: String(v) }))))));
-  $('#tab-journal').replaceChildren(el('div', { class: 'tw' }, stats), el('h2', { text: 'Closed trades', style: 'margin:12px 0 6px' }), el('div', { class: 'tw' }, trades));
-  const evRows = j.events.map((e) => el('tr', {},
-    el('td', { class: 'mono', text: e.ts.slice(11, 19) }), el('td', { text: e.kind }), el('td', { text: e.sym || '' }),
-    el('td', { style: 'text-align:left;white-space:normal', text: Object.entries(e.payload).map(([k, v]) => `${k}=${v}`).join(' · ') })));
-  const evTable = el('table', {}, el('thead', {}, th('Time', 'Event', 'Instrument', 'Details')), el('tbody', {}, ...evRows));
-  $('#tab-events').replaceChildren(el('div', { class: 'tw' }, evTable));
+// ---------- canvas helpers ----------
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.height_css || (cv.height_css = cv.height);
+  cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px";
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.font = "11px Inter,system-ui,sans-serif";
+  return [g, w, h];
 }
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
-// ---------- footprint canvas ----------
-const cv = $('#fp'), cw = $('#cw'), ctx = cv.getContext('2d');
-const AXIS = 76, HEAD = 20, DV = 34, CVD = 64;
-function resize() { const r = cw.getBoundingClientRect(), d = devicePixelRatio || 1; cv.width = r.width * d; cv.height = r.height * d; ctx.setTransform(d, 0, 0, d, 0, 0); S.dirty = true; }
-new ResizeObserver(resize).observe(cw);
-
-function geom() {
-  const W = cw.clientWidth, H = cw.clientHeight;
-  return { W, H, plotR: W - AXIS, plotT: HEAD, plotB: H - DV - CVD - 6 };
-}
-function allBars() { return S.live ? S.bars.filter((b) => b.t !== S.live.t).concat([S.live]) : S.bars; }
-
-function draw() {
-  requestAnimationFrame(draw);
-  if (!S.dirty) return;
-  S.dirty = false;
-  const g = geom(), bars = allBars(), snap = S.snap || {};
-  const row = snap.row || (bars[0] || {}).row || 1;
-  ctx.fillStyle = C.bg; ctx.fillRect(0, 0, g.W, g.H);
-  if (!bars.length) { ctx.fillStyle = C.muted; ctx.font = '13px Inter'; ctx.fillText('Waiting for ticks…', 20, 40); return; }
-  if (S.follow || S.center == null) S.center = snap.ltp ?? bars[bars.length - 1].c;
-  const mid = (g.plotT + g.plotB) / 2;
-  const yOf = (p) => mid - (p - S.center) / row * S.rowH;
-  const pOfTop = S.center + (mid - g.plotT) / S.rowH * row, pOfBot = S.center - (g.plotB - mid) / S.rowH * row;
-  const nVis = Math.max(1, Math.floor(g.plotR / S.colW));
-  const end = bars.length - S.scroll, startI = Math.max(0, end - nVis);
-  const vis = bars.slice(startI, end);
-  const xOf = (i) => g.plotR - (vis.length - i) * S.colW;
-  S.layout = { vis, xOf, yOf, row, g };
-
-  ctx.save(); ctx.beginPath(); ctx.rect(0, g.plotT, g.plotR, g.plotB - g.plotT); ctx.clip();
-  // grid
-  ctx.strokeStyle = C.grid; ctx.lineWidth = 1;
-  const step = row * Math.max(1, Math.round(60 / S.rowH));
-  for (let p = Math.floor(pOfBot / step) * step; p <= pOfTop; p += step) { const y = Math.round(yOf(p)) + .5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(g.plotR, y); ctx.stroke(); }
-  // signal zones
-  const sigs = ((S.status || {}).signals || []).filter((s) => s.sym === S.sym && s.zone && s.zone !== 'null');
-  for (const s of sigs) {
-    const z = JSON.parse(s.zone); const i = vis.findIndex((b) => b.t === s.bar_t); if (i < 0) continue;
-    const x0 = xOf(Math.max(0, i - 2)), x1 = Math.min(g.plotR, xOf(i) + S.colW * 4);
-    ctx.fillStyle = C.zone; ctx.fillRect(x0, yOf(z[1]), x1 - x0, yOf(z[0]) - yOf(z[1]));
+// ---------- price chart with FRVP ----------
+let chartData = null;
+function drawChart() {
+  const cv = $("#chart"), d = chartData;
+  cv.height_css = cv.clientWidth < 600 ? 300 : 380;
+  const [g, W, H] = setupCanvas(cv);
+  g.clearRect(0, 0, W, H);
+  if (!d || !d.bars || (!d.bars.length && !d.forming)) {
+    g.fillStyle = css("--mut"); g.fillText(sym ? "No candles for " + sym + " yet" : "Select a stock from the scanner", 12, 24);
+    $("#chTitle").textContent = sym || "Select a stock from the scanner"; $("#chInfo").textContent = ""; return;
   }
-  // bars
-  const showText = S.colW >= 84 && S.rowH >= 13;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = `${Math.min(12, S.rowH - 5)}px "JetBrains Mono", monospace`;
-  vis.forEach((b, i) => {
-    const x = xOf(i), w = S.colW - 4;
-    const maxCell = Math.max(1, ...b.cells.map((c) => c[1] + c[2]));
-    for (const c of b.cells) {
-      const [p, bid, ask, imb, rb, ra] = c;
-      const y0 = yOf(p + row), y1 = yOf(p);
-      if (y1 < g.plotT - S.rowH || y0 > g.plotB + S.rowH) continue;
-      const h = Math.max(1, y1 - y0 - 1);
-      ctx.fillStyle = imb === 1 ? C.buyImb : imb === -1 ? C.sellImb : C.cell; ctx.fillRect(x + 5, y0, w - 5, h);
-      if (!imb) { ctx.fillStyle = 'rgba(154,164,178,.10)'; ctx.fillRect(x + 5, y0, (w - 5) * (bid + ask) / maxCell, h); }
-      if (p === b.poc) { ctx.strokeStyle = C.fg; ctx.lineWidth = 1; ctx.strokeRect(x + 5.5, y0 + .5, w - 6, h - 1); }
-      if (rb) { ctx.fillStyle = C.zoneT; ctx.beginPath(); ctx.arc(x + 9, y0 + h / 2, 2.2, 0, 7); ctx.fill(); }
-      if (ra) { ctx.fillStyle = C.zoneT; ctx.beginPath(); ctx.arc(x + w - 4, y0 + h / 2, 2.2, 0, 7); ctx.fill(); }
-      if (showText) { ctx.fillStyle = imb ? '#FFFFFF' : C.fg; ctx.fillText(`${fmtK(bid)} × ${fmtK(ask)}`, x + 5 + (w - 5) / 2, y0 + h / 2 + .5); }
-    }
-    // candle strip
-    const up = b.c >= b.o;
-    ctx.fillStyle = '#3A4350'; ctx.fillRect(x + 1, yOf(b.h + row), 1, yOf(b.l) - yOf(b.h + row));
-    ctx.fillStyle = up ? C.buy : C.sell;
-    const yt = yOf(Math.max(b.o, b.c) + row), yb = yOf(Math.min(b.o, b.c));
-    ctx.fillRect(x, yt, 3, Math.max(2, yb - yt));
+  const bars = d.bars.concat(d.forming ? [{...d.forming, forming: true}] : []);
+  $("#chTitle").textContent = `${d.sym} · ${d.tf}m`;
+  $("#chInfo").textContent = `POC ${N(d.poc)} · VA ${d.va ? N(d.va[0]) + "–" + N(d.va[1]) : "—"} · row ${d.row}` +
+    (d.status ? ` · long: ${d.status.LONG || "—"} · short: ${d.status.SHORT || "—"}` : "");
+  const pr = Math.min(170, W * 0.24), axis = 56, pw = W - pr - axis, top = 10, bot = H - 22;
+  let lo = Math.min(...bars.map(b => b.l)), hi = Math.max(...bars.map(b => b.h));
+  (d.positions || []).forEach(p => { lo = Math.min(lo, p.stop0 || lo); hi = Math.max(hi, p.stop0 || hi); });
+  (d.signals || []).forEach(s => { lo = Math.min(lo, s.stop); hi = Math.max(hi, s.stop); });
+  const pad = (hi - lo) * 0.06 || 1; lo -= pad; hi += pad;
+  const y = v => top + (hi - v) / (hi - lo) * (bot - top);
+  const n = Math.max(bars.length, 20), bw = pw / n, x = i => i * bw + bw / 2;
+  // grid + axis
+  g.strokeStyle = "#1e2833"; g.fillStyle = css("--mut"); g.lineWidth = 1;
+  for (let k = 0; k <= 5; k++) { const v = lo + (hi - lo) * k / 5, yy = y(v); g.beginPath(); g.moveTo(0, yy); g.lineTo(pw, yy); g.stroke(); g.fillText(N(v), pw + pr + 4, yy + 4); }
+  // value area
+  if (d.va) { g.fillStyle = "#4c9aff18"; g.fillRect(0, y(d.va[1]), pw + pr, y(d.va[0]) - y(d.va[1])); }
+  // profile
+  if (d.profile && d.profile.length) {
+    const mx = Math.max(...d.profile.map(r => r[1])), rh = Math.max(1, Math.abs(y(0) - y(d.row)) - 0.5);
+    d.profile.forEach(([p, v]) => { g.fillStyle = Math.abs(p - d.poc) < d.row / 2 ? "#f0b429" : "#4c9aff66"; g.fillRect(pw + 4, y(p) - rh / 2, (pr - 8) * v / mx, rh); });
+  }
+  // candles
+  bars.forEach((b, i) => {
+    const up = b.c >= b.o, col = up ? css("--up") : css("--dn");
+    g.strokeStyle = col; g.fillStyle = b.forming ? "transparent" : col; g.globalAlpha = b.forming ? 0.7 : 1;
+    g.beginPath(); g.moveTo(x(i), y(b.h)); g.lineTo(x(i), y(b.l)); g.stroke();
+    const bh = Math.max(1, Math.abs(y(b.o) - y(b.c))), bwid = Math.max(2, bw * 0.65);
+    if (b.forming) g.strokeRect(x(i) - bwid / 2, Math.min(y(b.o), y(b.c)), bwid, bh); else g.fillRect(x(i) - bwid / 2, Math.min(y(b.o), y(b.c)), bwid, bh);
+    g.globalAlpha = 1;
   });
-  // positions
-  for (const p of ((S.status || {}).positions || []).filter((p) => p.sym === S.sym && p.entry)) {
-    const line = (v, col, label) => { const y = Math.round(yOf(v + row / 2)) + .5; ctx.strokeStyle = col; ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(g.plotR, y); ctx.stroke(); ctx.setLineDash([]);
-      ctx.fillStyle = col; ctx.textAlign = 'left'; ctx.font = '11px Inter'; ctx.fillText(label, 6, y - 7); };
-    line(p.entry, C.fg, `${p.side} ${p.open_units} @ ${fmt(p.entry)}`); line(p.stop, C.sell, 'Stop'); line(p.t1, C.buyT, 'T1'); line(p.t2, C.buyT, 'T2');
-  }
-  // ltp
-  if (snap.ltp != null) { const y = Math.round(yOf(snap.ltp + row / 2)) + .5; ctx.strokeStyle = 'rgba(230,233,238,.5)'; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(g.plotR, y); ctx.stroke(); }
-  ctx.restore();
-
-  // header times + bottom panes
-  ctx.textAlign = 'center'; ctx.font = '11px "JetBrains Mono", monospace';
-  const cvds = vis.map((b) => b.cvd), cmin = Math.min(...cvds, 0), cmax = Math.max(...cvds, 0), crng = cmax - cmin || 1;
-  const cy = (v) => g.H - 6 - (v - cmin) / crng * (CVD - 12);
-  vis.forEach((b, i) => {
-    const x = xOf(i) + S.colW / 2;
-    ctx.fillStyle = b.closed ? C.muted : C.fg; ctx.fillText(hhmm(b.t) + (b.closed ? '' : ' •'), x, HEAD / 2);
-    ctx.fillStyle = b.d >= 0 ? C.buyT : C.sellT; ctx.fillText('Δ ' + sgn(b.d), x, g.plotB + 14);
-    ctx.fillStyle = C.muted; ctx.fillText('V ' + fmtK(b.v), x, g.plotB + 28);
+  // POC line
+  if (d.poc) { g.strokeStyle = "#f0b429"; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(0, y(d.poc)); g.lineTo(pw + pr, y(d.poc)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = "#f0b429"; g.fillText("POC " + N(d.poc), 4, y(d.poc) - 4); }
+  // signals
+  const idx = t => bars.findIndex(b => b.t === t);
+  (d.signals || []).forEach(s => {
+    const i = idx(s.bar_t); if (i < 0) return;
+    const long = s.side === "LONG", yy = long ? y(bars[i].l) + 12 : y(bars[i].h) - 12;
+    g.fillStyle = s.accepted ? (long ? css("--up") : css("--dn")) : css("--mut");
+    g.beginPath(); if (long) { g.moveTo(x(i), yy - 9); g.lineTo(x(i) - 6, yy + 2); g.lineTo(x(i) + 6, yy + 2); } else { g.moveTo(x(i), yy + 9); g.lineTo(x(i) - 6, yy - 2); g.lineTo(x(i) + 6, yy - 2); }
+    g.fill();
+    g.strokeStyle = css("--warn"); g.setLineDash([2, 3]); g.beginPath(); g.moveTo(x(i), y(s.stop)); g.lineTo(pw, y(s.stop)); g.stroke(); g.setLineDash([]);
   });
-  ctx.strokeStyle = C.axis; ctx.beginPath(); ctx.moveTo(0, g.plotB + 36.5); ctx.lineTo(g.W, g.plotB + 36.5); ctx.stroke();
-  ctx.strokeStyle = C.axis; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(0, cy(0)); ctx.lineTo(g.plotR, cy(0)); ctx.stroke(); ctx.setLineDash([]);
-  ctx.strokeStyle = C.buy; ctx.lineWidth = 2; ctx.beginPath();
-  vis.forEach((b, i) => { const x = xOf(i) + S.colW / 2; i ? ctx.lineTo(x, cy(b.cvd)) : ctx.moveTo(x, cy(b.cvd)); }); ctx.stroke(); ctx.lineWidth = 1;
-  ctx.textAlign = 'left'; ctx.fillStyle = C.muted; ctx.fillText('CVD ' + sgn(vis[vis.length - 1].cvd), g.plotR + 6, g.H - CVD / 2);
-
-  // price axis
-  ctx.fillStyle = C.bg; ctx.fillRect(g.plotR, 0, AXIS, g.plotB);
-  ctx.strokeStyle = C.axis; ctx.beginPath(); ctx.moveTo(g.plotR + .5, 0); ctx.lineTo(g.plotR + .5, g.plotB); ctx.stroke();
-  ctx.fillStyle = C.muted; ctx.textAlign = 'left';
-  for (let p = Math.floor(pOfBot / step) * step; p <= pOfTop; p += step) { const y = yOf(p + row / 2); if (y > g.plotT && y < g.plotB) ctx.fillText(fmt(p, row < 1 ? 2 : 0), g.plotR + 6, y); }
-  if (snap.ltp != null) { const y = yOf(snap.ltp + row / 2); ctx.fillStyle = C.fg; ctx.fillRect(g.plotR + 1, y - 9, AXIS - 2, 18); ctx.fillStyle = C.bg; ctx.font = '600 11px "JetBrains Mono", monospace'; ctx.fillText(fmt(snap.ltp), g.plotR + 6, y + .5); }
+  (d.positions || []).filter(p => p.status === "OPEN").forEach(p => {
+    g.strokeStyle = css("--warn"); g.beginPath(); g.moveTo(0, y(p.stop)); g.lineTo(pw, y(p.stop)); g.stroke();
+    g.fillStyle = css("--warn"); g.fillText("stop " + N(p.stop), 4, y(p.stop) - 3);
+  });
+  // time axis
+  g.fillStyle = css("--mut");
+  bars.forEach((b, i) => { if (i % Math.ceil(n / 8) === 0) g.fillText(b.t.slice(11, 16), x(i) - 14, H - 6); });
+  // tooltip
+  cv.onmousemove = e => {
+    const r = cv.getBoundingClientRect(), i = Math.floor((e.clientX - r.left) / bw), tip = $("#chTip");
+    if (i < 0 || i >= bars.length || e.clientX - r.left > pw) { tip.style.display = "none"; return; }
+    const b = bars[i];
+    tip.innerHTML = `${b.t.slice(11, 16)}${b.forming ? " (forming)" : ""}<br>O ${N(b.o)} H ${N(b.h)}<br>L ${N(b.l)} C ${N(b.c)}<br>Vol ${Math.round(b.v).toLocaleString("en-IN")}`;
+    tip.style.display = "block"; tip.style.left = Math.min(e.clientX - r.left + 12, W - 150) + "px"; tip.style.top = Math.max(0, e.clientY - r.top - 60) + "px";
+  };
+  cv.onmouseleave = () => $("#chTip").style.display = "none";
 }
-requestAnimationFrame(draw);
+window.addEventListener("resize", () => { if (tab === "live") drawChart(); if (curveState) drawCurve(...curveState); if (jCurveState) drawCurve(...jCurveState); });
 
-// pan / zoom / hover
-let drag = null;
-cw.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, y: e.clientY, scroll: S.scroll, center: S.center }; cw.setPointerCapture(e.pointerId); });
-cw.addEventListener('pointermove', (e) => {
-  if (drag) {
-    const row = (S.snap || {}).row || 1;
-    S.scroll = Math.max(0, Math.min(allBars().length - 1, drag.scroll + Math.round((e.clientX - drag.x) / S.colW)));
-    const dy = e.clientY - drag.y; if (Math.abs(dy) > 3) { S.follow = false; S.center = drag.center + dy / S.rowH * row; }
-    S.dirty = true; return;
-  }
-  hover(e);
-});
-cw.addEventListener('pointerup', () => (drag = null));
-cw.addEventListener('pointerleave', () => { $('#tip').hidden = true; });
-cw.addEventListener('wheel', (e) => { e.preventDefault(); if (e.ctrlKey || e.metaKey) zoom(e.deltaY < 0 ? 1 : -1); else { S.follow = false; S.center = (S.center || 0) - Math.sign(e.deltaY) * ((S.snap || {}).row || 1) * 2; S.dirty = true; } }, { passive: false });
-cw.addEventListener('dblclick', () => { S.follow = true; S.scroll = 0; S.dirty = true; });
-function zoom(d) { S.rowH = Math.max(8, Math.min(30, S.rowH + d * 2)); S.colW = Math.max(40, Math.min(180, S.colW + d * 12)); S.dirty = true; }
-$('#zIn').onclick = () => zoom(1); $('#zOut').onclick = () => zoom(-1); $('#zFit').onclick = () => { S.follow = true; S.scroll = 0; S.dirty = true; };
-function hover(e) {
-  const L = S.layout, tip = $('#tip'); if (!L) return;
-  const r = cw.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
-  const i = L.vis.findIndex((b, k) => x >= L.xOf(k) && x < L.xOf(k) + S.colW);
-  if (i < 0 || y < L.g.plotT || y > L.g.plotB) { tip.hidden = true; return; }
-  const b = L.vis[i];
-  const c = b.cells.find((c) => y >= L.yOf(c[0] + L.row) && y < L.yOf(c[0]));
-  tip.replaceChildren(el('div', { class: 'mono', text: `${hhmm(b.t)} · O ${fmt(b.o)} H ${fmt(b.h)} L ${fmt(b.l)} C ${fmt(b.c)}` }),
-    el('div', { class: 'mono', text: `Δ ${sgn(b.d)} · Vol ${fmtI(b.v)} · CVD ${sgn(b.cvd)}` }),
-    c ? el('div', { class: 'mono', text: `${fmt(c[0])}: sell ${fmtI(c[1])} × buy ${fmtI(c[2])} (Δ ${sgn(c[2] - c[1])})${c[4] || c[5] ? ` · refills bid ${c[4]} ask ${c[5]}` : ''}` }) : null);
-  tip.hidden = false;
-  tip.style.left = Math.min(x + 14, r.width - tip.offsetWidth - 4) + 'px'; tip.style.top = Math.max(0, y - 60) + 'px';
+// generic line chart for P&L curves
+let curveState = null, jCurveState = null;
+function drawCurve(cvSel, tipSel, labels, series) {
+  const cv = $(cvSel), [g, W, H] = setupCanvas(cv);
+  g.clearRect(0, 0, W, H);
+  if (!labels.length) { g.fillStyle = css("--mut"); g.fillText("No trades", 12, 24); return; }
+  const all = series.flatMap(s => s.values).concat([0]);
+  let lo = Math.min(...all), hi = Math.max(...all); const pad = (hi - lo) * 0.08 || 1; lo -= pad; hi += pad;
+  const L = 70, R = 10, T = 10, B = H - 22, x = i => L + (labels.length === 1 ? (W - L - R) / 2 : i * (W - L - R) / (labels.length - 1)), y = v => T + (hi - v) / (hi - lo) * (B - T);
+  g.strokeStyle = "#1e2833"; g.fillStyle = css("--mut");
+  for (let k = 0; k <= 4; k++) { const v = lo + (hi - lo) * k / 4; g.beginPath(); g.moveTo(L, y(v)); g.lineTo(W - R, y(v)); g.stroke(); g.fillText(INR(v), 2, y(v) + 4); }
+  g.strokeStyle = "#3a4a5c"; g.beginPath(); g.moveTo(L, y(0)); g.lineTo(W - R, y(0)); g.stroke();
+  series.forEach(s => { g.strokeStyle = s.color; g.lineWidth = s.width || 2; g.beginPath(); s.values.forEach((v, i) => i ? g.lineTo(x(i), y(v)) : g.moveTo(x(i), y(v))); g.stroke(); g.lineWidth = 1; });
+  g.fillStyle = css("--mut"); const step = Math.ceil(labels.length / 6);
+  labels.forEach((l, i) => { if (i % step === 0) g.fillText(l.slice(5), x(i) - 14, H - 6); });
+  cv.onmousemove = e => {
+    const r = cv.getBoundingClientRect(), fx = e.clientX - r.left;
+    const i = Math.max(0, Math.min(labels.length - 1, Math.round((fx - L) / ((W - L - R) / Math.max(labels.length - 1, 1)))));
+    const tip = $(tipSel); tip.innerHTML = `<b>${labels[i]}</b><br>` + series.map(s => `${s.name}: ${SINR(s.values[i])}`).join("<br>");
+    tip.style.display = "block"; tip.style.left = Math.min(fx + 12, W - 190) + "px"; tip.style.top = "10px";
+  };
+  cv.onmouseleave = () => $(tipSel).style.display = "none";
 }
 
-start().catch(() => showLogin());
+// ---------- journal ----------
+let jMode = "all", jPer = "daily", jData = null;
+$$("#jSeg button").forEach(b => b.onclick = () => { jMode = b.dataset.m; $$("#jSeg button").forEach(x => x.classList.toggle("on", x === b)); loadJournal(); });
+$$("#pSeg button").forEach(b => b.onclick = () => { jPer = b.dataset.p; $$("#pSeg button").forEach(x => x.classList.toggle("on", x === b)); renderJournal(); });
+async function loadJournal() { try { jData = await api("/api/journal?mode=" + jMode); renderJournal(); } catch (e) { toast(e.message); } }
+function renderJournal() {
+  const j = jData; if (!j) return;
+  const s = j.pnl.summary;
+  $("#jKpis").innerHTML = [["Net P&L", SINR(s.pnl), cls(s.pnl)], ["Trades", s.trades, ""], ["Win rate", N(s.win_rate, 1) + "%", ""],
+    ["Profit factor", s.profit_factor ?? "—", ""], ["Avg win", INR(s.avg_win), "up"], ["Avg loss", INR(s.avg_loss), "dn"], ["Max drawdown", INR(s.max_drawdown), "dn"]]
+    .map(([l, v, c]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div></div>`).join("");
+  const per = j.pnl[jPer] || [];
+  $("#jPer tbody").innerHTML = per.length ? per.slice().reverse().map(r => `<tr>${td(r.period, "l")}${td(r.trades, "num")}${td(N(r.win_rate, 1), "num")}${td(SINR(r.pnl), "num " + cls(r.pnl))}${td(SINR(r.cum), "num " + cls(r.cum))}</tr>`).join("")
+    : `<tr><td colspan="5" class="empty">No closed trades</td></tr>`;
+  jCurveState = ["#jCurve", "#jTip", (j.pnl.daily || []).map(r => r.period), [{name: "Net", color: "#4c9aff", values: (j.pnl.daily || []).map(r => r.cum)}]];
+  drawCurve(...jCurveState);
+  $("#jGrp tbody").innerHTML = j.groups.length ? j.groups.map(g => `<tr>${td(g.side, "l")}${td(g.instrument, "l")}${td(g.mode, "l")}${td(g.trades, "num")}${td(N(g.win_rate, 1), "num")}${td(N(g.avg_r), "num")}${td(g.profit_factor ?? "—", "num")}${td(SINR(g.pnl), "num " + cls(g.pnl))}</tr>`).join("")
+    : `<tr><td colspan="8" class="empty">—</td></tr>`;
+  $("#jTr tbody").innerHTML = j.trades.length ? j.trades.map(p => `<tr>${td(p.day, "l")}${td(esc(p.sym), "l")}${td(p.side, "l")}${td(p.instrument, "l")}${td(p.mode, "l")}${td(esc(p.tradingsymbol), "l")}
+    ${td(p.qty, "num")}${td(N(p.entry_px), "num")}${td(N(p.exit_px), "num")}${td(esc(p.exit_reason), "l")}${td(SINR(p.gross), "num " + cls(p.gross))}${td(INR(p.charges), "num")}${td(SINR(p.pnl), "num " + cls(p.pnl))}</tr>`).join("")
+    : `<tr><td colspan="13" class="empty">No closed trades</td></tr>`;
+  $("#jSig tbody").innerHTML = j.signals.map(g => `<tr>${td(g.day, "l")}${td(g.at.slice(11, 16), "l")}${td(esc(g.sym), "l")}${td(g.side, "l")}${td(N(g.entry), "num")}${td(N(g.stop_pct), "num")}${td(esc(g.status + (g.accepted ? "" : " · " + g.reason)), "l")}</tr>`).join("") || `<tr><td colspan="7" class="empty">—</td></tr>`;
+  $("#jEv tbody").innerHTML = j.events.map(e => `<tr>${td(e.ts.slice(5, 19).replace("T", " "), "l")}${td(esc(e.kind), "l")}${td(esc(e.sym), "l")}${td(esc(JSON.stringify(e.payload)).slice(0, 160), "l")}</tr>`).join("");
+}
 
-// ---------- alerts ----------
-const seenSig = new Set(); let sigInit = false;
-$('#alerts').checked = localStorage.getItem('fp_alerts') === '1';
-$('#alerts').onchange = async (e) => {
-  localStorage.setItem('fp_alerts', e.target.checked ? '1' : '0');
-  if (e.target.checked && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
-  if (e.target.checked) beep();
+// ---------- config forms ----------
+let cfgMeta = null;
+async function getCfgMeta() { cfgMeta = await api("/api/config"); return cfgMeta; }
+function buildForm(el, values, base) {
+  el.innerHTML = cfgMeta.schema.map(([group, fields]) => `<fieldset><legend>${esc(group)}</legend><div class="form">${fields.map(([k, label, type, opts]) => {
+    const v = values[k];
+    let inp;
+    if (type === "choice" || (type === "int" && opts)) inp = `<select data-k="${k}">${opts.map(o => `<option ${String(o) === String(v) ? "selected" : ""}>${o}</option>`).join("")}</select>`;
+    else if (type === "bool") inp = `<input type="checkbox" data-k="${k}" ${v ? "checked" : ""}>`;
+    else if (type === "time") inp = `<input type="time" data-k="${k}" value="${esc(v)}">`;
+    else if (type === "text") inp = `<input data-k="${k}" value="${esc(v)}">`;
+    else inp = `<input type="number" step="any" data-k="${k}" value="${esc(v)}">`;
+    return `<div class="field" data-f="${k}"><label>${esc(label)}</label>${inp}</div>`;
+  }).join("")}</div></fieldset>`).join("");
+  const mark = () => $$("[data-k]", el).forEach(i => i.closest(".field").classList.toggle("changed", String(readVal(i)) !== String(base[i.dataset.k])));
+  el.oninput = mark; mark();
+}
+function readVal(i) { return i.type === "checkbox" ? i.checked : i.value; }
+function readForm(el) { const o = {}; $$("[data-k]", el).forEach(i => o[i.dataset.k] = readVal(i)); return o; }
+
+async function loadCfg() { await getCfgMeta(); buildForm($("#cForm"), cfgMeta.config, cfgMeta.config); }
+$("#cSave").onclick = async () => {
+  try { const r = await api("/api/config", {method: "PUT", body: {changes: readForm($("#cForm"))}}); toast("Saved — live setups rebuilt"); cfgMeta.config = r.config; buildForm($("#cForm"), r.config, r.config); }
+  catch (e) { toast(e.message, 6000); }
 };
-function beep() {
-  try { const a = new (window.AudioContext || window.webkitAudioContext)(); const o = a.createOscillator(), g = a.createGain();
-    o.frequency.value = 880; g.gain.setValueAtTime(.15, a.currentTime); g.gain.exponentialRampToValueAtTime(.001, a.currentTime + .4);
-    o.connect(g).connect(a.destination); o.start(); o.stop(a.currentTime + .4); } catch {}
-}
-function alertNew(pend) {
-  const fresh = pend.filter((s) => !seenSig.has(s.id));
-  fresh.forEach((s) => seenSig.add(s.id));
-  if (!sigInit) { sigInit = true; return; }
-  if (!fresh.length || !$('#alerts').checked) return;
-  beep();
-  for (const s of fresh) {
-    const msg = `${s.sym} ${s.side} · ${s.setup.replaceAll('_', ' ').toLowerCase()} · SL ${fmt(s.stop)} T1 ${fmt(s.t1)}`;
-    toast('New signal: ' + msg);
-    if ('Notification' in window && Notification.permission === 'granted' && document.hidden) new Notification('OrderFlow signal', { body: msg, tag: 'sig' + s.id });
-  }
-}
+$("#cDefaults").onclick = () => buildForm($("#cForm"), cfgMeta.defaults, cfgMeta.config);
 
-// ---------- P&L charts ----------
-function periodChart(box, rows, labelKey) {
-  const wrap = el('div', { class: 'pchart' }), c = el('canvas', { role: 'img', 'aria-label': 'P&L per period with cumulative line' });
-  wrap.append(c); box.append(wrap);
-  requestAnimationFrame(() => {
-    const W = wrap.clientWidth, H = wrap.clientHeight, d = devicePixelRatio || 1; c.width = W * d; c.height = H * d;
-    const g = c.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0);
-    if (!rows.length) { g.fillStyle = C.muted; g.font = '12px Inter'; g.fillText('No closed trades in this view yet.', 10, 24); return; }
-    const L = 64, R = 10, T = 10, B = 24, n = rows.length;
-    const vals = rows.flatMap((r) => [r.pnl, r.cum, 0]); const lo = Math.min(...vals), hi = Math.max(...vals), rng = hi - lo || 1;
-    const y = (v) => T + (hi - v) / rng * (H - T - B), bw = (W - L - R) / n;
-    g.font = '11px "JetBrains Mono", monospace'; g.fillStyle = C.muted; g.textAlign = 'right';
-    for (let k = 0; k <= 4; k++) { const v = lo + rng * k / 4; g.fillText('₹' + fmtK(Math.abs(Math.round(v))) .replace(/^/, v < 0 ? '−' : ''), L - 6, y(v) + 4);
-      g.strokeStyle = C.grid; g.beginPath(); g.moveTo(L, Math.round(y(v)) + .5); g.lineTo(W - R, Math.round(y(v)) + .5); g.stroke(); }
-    g.strokeStyle = C.axis; g.beginPath(); g.moveTo(L, Math.round(y(0)) + .5); g.lineTo(W - R, Math.round(y(0)) + .5); g.stroke();
-    const barW = Math.max(1, Math.min(48, bw * .7));
-    rows.forEach((r, i) => { g.fillStyle = r.pnl >= 0 ? C.buy : C.sell; const x = L + i * bw + (bw - barW) / 2; g.fillRect(x, Math.min(y(r.pnl), y(0)), barW, Math.abs(y(r.pnl) - y(0)) || 1); });
-    g.strokeStyle = C.fg; g.lineWidth = 1.5; g.beginPath();
-    rows.forEach((r, i) => { const x = L + i * bw + bw / 2; i ? g.lineTo(x, y(r.cum)) : g.moveTo(x, y(r.cum)); }); g.stroke();
-    g.fillStyle = C.muted; g.textAlign = 'center'; const every = Math.ceil(n / Math.max(1, Math.floor((W - L) / 70)));
-    rows.forEach((r, i) => { if (i % every === 0) g.fillText(String(r[labelKey]).slice(labelKey === 'period' && r.period.length === 10 ? 5 : 0), L + i * bw + bw / 2, H - 6); });
-  });
+// ---------- history ----------
+let hTimer = null;
+async function loadHistory() {
+  try {
+    const h = await api("/api/history");
+    const c = h.coverage || {};
+    $("#hInfo").textContent = c.candles ? `${c.stocks} stocks · ${(c.first || "").slice(0, 10)} → ${(c.last || "").slice(0, 16).replace("T", " ")} · ${c.candles.toLocaleString("en-IN")} candles (${h.tf}m)` : "no data yet";
+    const run = h.state === "RUNNING";
+    $("#hBar").style.width = run && h.total ? (100 * h.done / h.total) + "%" : (c.candles ? "100%" : "0");
+    $("#hStat").textContent = run ? `downloading ${h.done}/${h.total} ${h.sym || ""}` : h.state === "IDLE" ? "" : `${h.state.toLowerCase()}${h.finished ? " " + h.finished.slice(0, 16).replace("T", " ") : ""}${h.errors ? ` · ${h.errors} errors` : ""}${h.last_error ? " · " + h.last_error : ""}`;
+    $("#hDl").style.display = run ? "none" : ""; $("#hCancel").style.display = run ? "" : "none";
+    if (!$("#bFrom").value && h.days && h.days.length) { $("#bFrom").value = h.days[0]; $("#bTo").value = h.days[h.days.length - 1]; }
+    clearTimeout(hTimer); if (run) hTimer = setTimeout(loadHistory, 2000);
+  } catch (e) { toast(e.message); }
 }
-function summaryChips(sm) {
-  const chip = (k, v, col) => el('div', { class: 'chip' }, el('span', { text: k }), el('b', { class: 'mono', style: col ? `color:${col}` : '', text: v }));
-  return el('div', { class: 'chips' }, chip('Total P&L', '₹' + sgn(sm.pnl), sm.pnl >= 0 ? C.buyT : C.sellT), chip('Trades', fmtI(sm.trades)),
-    chip('Win rate', sm.win_rate + '%'), chip('Profit factor', sm.profit_factor ?? '—'), chip('Avg win / loss', `₹${fmtI(sm.avg_win)} / ₹${fmtI(sm.avg_loss)}`),
-    chip('Max drawdown', '₹' + sgn(sm.max_drawdown), C.sellT));
-}
-function simpleTable(headers, rows) {
-  const head = el('thead', {}, el('tr', {}, ...headers.map((h) => el('th', { text: h }))));
-  const body = el('tbody', {}, ...rows.map((r) => el('tr', {}, ...r.map((v) => el('td', { text: String(v) })))));
-  return el('div', { class: 'tw' }, el('table', {}, head, body));
-}
-function periodTable(rows) {
-  const th = (...h) => el('tr', {}, ...h.map((x) => el('th', { text: x })));
-  return el('div', { class: 'tw' }, el('table', {}, el('thead', {}, th('Period', 'Trades', 'Won', 'Lost', 'Win rate', 'Best ₹', 'Worst ₹', 'P&L ₹', 'Cumulative ₹')),
-    el('tbody', {}, ...rows.slice().reverse().map((r) => el('tr', {}, ...[r.period, r.trades, r.wins, r.losses, r.win_rate + '%', sgn(r.best), sgn(r.worst), sgn(r.pnl), sgn(r.cum)]
-      .map((v, i) => el('td', { text: String(v), style: i === 7 ? `color:${r.pnl >= 0 ? C.buyT : C.sellT}` : '' })))))));
-}
-const P = { mode: 'paper', per: 'daily' };
-for (const [id, key] of [['#pnlMode', 'mode'], ['#pnlPer', 'per']]) $(id).querySelectorAll('button').forEach((b) => b.onclick = () => {
-  P[key] = b.dataset.v; $(id).querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); loadPnl(); });
-async function loadPnl() {
-  if ($('#tab-pnl').hidden) return;
-  let r; try { r = await api('/api/pnl?mode=' + P.mode); } catch { return; }
-  const box = $('#pnlBody'); box.replaceChildren(summaryChips(r.summary));
-  periodChart(box, r[P.per], 'period'); box.append(periodTable(r[P.per]));
-}
+$("#hDl").onclick = async () => { try { await api("/api/history/download", {method: "POST"}); loadHistory(); } catch (e) { toast(e.message, 6000); } };
+$("#hCancel").onclick = async () => { await api("/api/history/cancel", {method: "POST"}); loadHistory(); };
 
 // ---------- backtest ----------
-let btPoll = null;
-async function loadBacktest() {
-  const [d, b] = await Promise.all([api('/api/backtest/days'), api('/api/backtest')]);
-  const rk = (S.status || {}).risk || {};
-  if (!$('#btRisk').value) $('#btRisk').value = rk.risk_per_trade || 2000;
-  if (!$('#btLoss').value) $('#btLoss').value = rk.max_daily_loss || 5000;
-  $('#btDays').replaceChildren(...(d.days.length ? [el('label', {}, el('input', { type: 'checkbox', id: 'btAll', onchange: (e) => $('#btDays').querySelectorAll('input[data-day]').forEach((x) => (x.checked = e.target.checked)) }), 'All days')]
-    .concat(d.days.slice().reverse().map((x) => el('label', {}, el('input', { type: 'checkbox', 'data-day': x.day }), `${x.day} · ${x.mb} MB`)))
-    : [el('span', { class: 'muted', text: 'No recorded days yet. Recording starts with the first live session after your Kite login.' })]));
-  if (!$('#btSetups').children.length) $('#btSetups').replaceChildren(...d.setups.map((s) => el('label', {}, el('input', { type: 'checkbox', 'data-setup': s, checked: '' }), s.replaceAll('_', ' ').toLowerCase())));
-  renderBt(b);
+let bBase = null, bTimer = null, runData = null, sortK = "day", sortDir = 1;
+async function ensureBtForm(reset = false) {
+  if (!cfgMeta) await getCfgMeta();
+  if (!bBase || reset) { bBase = {...cfgMeta.config}; buildForm($("#bForm"), bBase, cfgMeta.config); }
 }
-function renderBt(b) {
-  const st = b.status || {};
-  $('#btStatus').textContent = st.state === 'RUNNING' ? `Running… ${st.done}/${st.total} days${st.current ? ' (last ' + st.current + ')' : ''}` :
-    st.state === 'ERROR' ? 'Error: ' + st.error : st.state === 'DONE' ? 'Done.' : '';
-  $('#btRun').disabled = st.state === 'RUNNING';
-  if (st.state === 'RUNNING' && !btPoll) btPoll = setInterval(async () => { const x = await api('/api/backtest'); renderBt(x); if (x.status.state !== 'RUNNING') { clearInterval(btPoll); btPoll = null; } }, 2000);
-  const r = b.result, box = $('#btResult');
-  if (!r) { box.replaceChildren(); return; }
-  const p = r.params, th = (...h) => el('tr', {}, ...h.map((x) => el('th', { text: x })));
-  box.replaceChildren(el('span', { class: 'label', text: r.label }),
-    el('p', { class: 'muted small', text: `${p.days.length} day(s) ${p.days[0]} → ${p.days[p.days.length - 1]} · ${p.strategy_tf}m signals · risk ₹${fmtI(p.risk.risk_per_trade)}/trade · ${r.signals} signals · ${r.seconds}s${r.cancelled ? ' · CANCELLED (partial)' : ''}` }),
-    summaryChips(r.report.summary));
-  periodChart(box, r.report.daily, 'period');
-  const setupRows = r.setups.map((s) => [s.setup.replaceAll('_', ' ').toLowerCase(), s.trades, s.win_rate + '%', s.avg_r ?? '—', s.profit_factor ?? '—', sgn(s.pnl)]);
-  const tradeRows = r.trades.slice().reverse().map((t) => [t.day, t.sym, t.setup.replaceAll('_', ' ').toLowerCase(), t.side, t.units, fmt(t.entry), fmt(t.stop0), fmt(t.exit_px), (t.exit_reason || '').toLowerCase(), sgn(t.pnl)]);
-  box.append(el('h2', { text: 'By setup', style: 'margin:8px 0 6px' }), simpleTable(['Setup', 'Trades', 'Win rate', 'Avg R', 'Profit factor', 'P&L ₹'], setupRows));
-  box.append(el('h2', { text: 'Daily', style: 'margin:12px 0 6px' }), periodTable(r.report.daily));
-  box.append(el('h2', { text: 'Trades', style: 'margin:12px 0 6px' }), simpleTable(['Day', 'Instrument', 'Setup', 'Side', 'Units', 'Entry', 'Stop', 'Exit', 'Reason', 'P&L ₹'], tradeRows));
-}
-$('#btRun').onclick = async () => {
-  const days = [...$('#btDays').querySelectorAll('input[data-day]:checked')].map((x) => x.dataset.day);
-  const setups = [...$('#btSetups').querySelectorAll('input[data-setup]:checked')].map((x) => x.dataset.setup);
-  if (!days.length) return toast('Pick at least one recorded day');
-  if (!setups.length) return toast('Pick at least one setup');
-  try {
-    await api('/api/backtest', { method: 'POST', body: JSON.stringify({ days, setups, strategy_tf: +$('#btTf').value,
-      risk: { risk_per_trade: +$('#btRisk').value, max_daily_loss: +$('#btLoss').value } }) });
-    renderBt(await api('/api/backtest'));
-  } catch (e) { toast(e.message); }
+$("#bReset").onclick = async () => { await getCfgMeta(); await ensureBtForm(true); toast("Loaded live settings"); };
+$("#bRun").onclick = async () => {
+  await ensureBtForm();
+  const body = {start: $("#bFrom").value, end: $("#bTo").value, name: $("#bName").value, config: readForm($("#bForm"))};
+  if (!body.start || !body.end) return toast("Pick a date range");
+  try { await api("/api/backtest", {method: "POST", body}); pollBt(); } catch (e) { toast(e.message, 6000); }
 };
-$('#btCancel').onclick = () => api('/api/backtest/cancel', { method: 'POST' });
+$("#bCancel").onclick = async () => { await api("/api/backtest/cancel", {method: "POST"}); };
+async function pollBt() {
+  const s = await api("/api/backtest");
+  const run = s.state === "RUNNING";
+  $("#bRun").disabled = run; $("#bCancel").style.display = run ? "" : "none";
+  $("#bBar").style.width = run && s.total ? (100 * s.done / s.total) + "%" : s.state === "DONE" ? "100%" : "0";
+  $("#bStat").textContent = run ? `running ${s.done}/${s.total} ${s.sym}` : s.state === "ERROR" ? "error: " + s.error : s.state === "IDLE" ? "" : s.state.toLowerCase();
+  clearTimeout(bTimer);
+  if (run) bTimer = setTimeout(pollBt, 1200);
+  else if (s.state === "DONE" && s.run_id && (!runData || runData.id !== s.run_id)) { await showRun(s.run_id); loadRuns(); }
+}
+async function loadRuns() {
+  await ensureBtForm(); pollBt();
+  const r = await api("/api/runs");
+  $("#runs tbody").innerHTML = r.runs.length ? r.runs.map(x => { const s = x.summary;
+    return `<tr class="click ${runData && runData.id === x.id ? "sel" : ""}" data-run="${x.id}">${td(x.id, "l")}${td(esc(x.name), "l")}${td(x.created.slice(0, 16).replace("T", " "), "l")}
+    ${td(x.config.instrument, "l")}${td(x.config.direction, "l")}${td(s.trades, "num")}${td(N(s.win_rate, 1), "num")}${td(N(s.avg_r), "num")}${td(s.profit_factor ?? "—", "num")}
+    ${td(INR(s.max_drawdown), "num dn")}${td(SINR(s.net), "num " + cls(s.net))}${td(SINR(s.eq_net), "num " + cls(s.eq_net))}${td(SINR(s.opt_net), "num " + cls(s.opt_net))}
+    ${td(`<button class="small" data-del="${x.id}">Delete</button>`)}</tr>`; }).join("") : `<tr><td colspan="14" class="empty">No runs yet</td></tr>`;
+}
+$("#runs").onclick = async e => {
+  const del = e.target.closest("[data-del]");
+  if (del) { e.stopPropagation(); if (confirm("Delete this run?")) { await api("/api/runs/" + del.dataset.del, {method: "DELETE"}); loadRuns(); } return; }
+  const tr = e.target.closest("[data-run]"); if (tr) { await showRun(+tr.dataset.run); loadRuns(); }
+};
+async function showRun(id) {
+  runData = await api("/api/runs/" + id);
+  const R = runData.result, s = R.summary, m = R.meta, c = runData.config;
+  $("#bRes").style.display = "block";
+  $("#rTitle").textContent = `#${runData.id} ${runData.name} — ${c.instrument === "OPT" ? "ATM options" : "equity MIS"}, ${c.direction}, ${c.tf}m`;
+  $("#rCsv").href = `/api/runs/${runData.id}/trades.csv`;
+  $("#rKpis").innerHTML = [["Net P&L", SINR(s.net), cls(s.net)], ["Return on capital", P(s.return_pct), cls(s.return_pct)], ["Trades", s.trades, ""],
+    ["Win rate", N(s.win_rate, 1) + "%", ""], ["Avg R", N(s.avg_r), cls(s.avg_r)], ["Sum R", N(s.sum_r, 1), cls(s.sum_r)], ["Profit factor", s.profit_factor ?? "—", ""],
+    ["Max drawdown", INR(s.max_drawdown), "dn"], ["Sharpe (daily)", s.sharpe ?? "—", ""], ["Avg win", INR(s.avg_win), "up"], ["Avg loss", INR(s.avg_loss), "dn"],
+    ["Best day", SINR(s.best_day), "up"], ["Worst day", SINR(s.worst_day), "dn"], ["Win days", `${s.win_days}/${s.days}`, ""], ["Avg hold", N(s.avg_hold_min, 0) + " min", ""]]
+    .map(([l, v, cc]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${cc}">${v}</div></div>`).join("");
+  $("#rNote").innerHTML = `${m.start} → ${m.end} · ${m.stocks} stocks · ${m.trading_days} trading days · ${m.base_tf}-minute Kite candles. Equity fills are candle prices ± slippage. ` +
+    `<b>Option prices are MODELLED</b> (Black-Scholes, IV = realised vol × ${c.iv_mult}, floor ${c.iv_floor_pct}%; strike steps and lot sizes as listed on ${m.lot_sizes_as_of || "—"}); Kite has no history for expired contracts. ` +
+    `When a candle touches both stop and target the stop is assumed. All figures net of charges.` + (m.missing && m.missing.length ? ` No data for: ${m.missing.join(", ")}.` : "");
+  curveState = ["#rCurve", "#rTip", R.curve.map(r => r.day), [
+    {name: "Equity MIS", color: "#8b98a7", values: R.curve.map(r => r.eq_cum), width: 1.5},
+    {name: "ATM options", color: "#c38bff", values: R.curve.map(r => r.opt_cum), width: 1.5},
+    {name: "Chosen", color: "#4c9aff", values: R.curve.map(r => r.cum), width: 2.5}]];
+  drawCurve(...curveState);
+  const e = R.equity, o = R.options;
+  const rows = [["Trades", e.trades, o.trades], ["Net P&L", SINR(e.net), SINR(o.net)], ["Win rate", N(e.win_rate, 1) + "%", N(o.win_rate, 1) + "%"],
+    ["Avg trade", SINR(e.avg), SINR(o.avg)], ["Avg win", INR(e.avg_win), INR(o.avg_win)], ["Avg loss", INR(e.avg_loss), INR(o.avg_loss)],
+    ["Profit factor", e.profit_factor ?? "—", o.profit_factor ?? "—"], ["Max drawdown", INR(e.max_drawdown), INR(o.max_drawdown)],
+    ["Best trade", SINR(e.best), SINR(o.best)], ["Worst trade", SINR(e.worst), SINR(o.worst)], ["Charges", INR(e.charges), INR(o.charges)],
+    ["Avg capital per trade", "margin " + INR(c.margin_per_trade), "premium " + INR(o.avg_premium)]];
+  $("#rCmp tbody").innerHTML = rows.map(r => `<tr>${td(r[0], "l")}${td(r[1], "num")}${td(r[2], "num")}</tr>`).join("");
+  const f = R.signals;
+  $("#rFun tbody").innerHTML = [["Signals found", f.total], ["Passed strategy filters", f.passed_filters], ["Taken (after risk limits)", f.taken]].map(r => `<tr>${td(r[0], "l")}${td(r[1], "num")}</tr>`).join("") +
+    Object.entries(f.rejected_by_filters).map(([k, v]) => `<tr>${td("<span class='mut'>filtered: " + esc(k) + "</span>", "l")}${td(v, "num")}</tr>`).join("") +
+    Object.entries(f.skipped_by_risk).map(([k, v]) => `<tr>${td("<span class='mut'>risk: " + esc(k.toLowerCase().replaceAll("_", " ")) + "</span>", "l")}${td(v, "num")}</tr>`).join("");
+  const bds = {by_side: "Side", by_time: "Entry time", by_stop: "Stop distance", by_move: "Early move", by_exit: "Exit reason", by_weekday: "Weekday", by_month: "Month", by_strong: "Break candle", top_symbols: "Best stocks", bottom_symbols: "Worst stocks"};
+  const sel = $("#rBd"), cur = sel.value || "by_side";
+  sel.innerHTML = Object.entries(bds).map(([k, l]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${l}</option>`).join("");
+  sel.onchange = renderBd; renderBd(); renderTrades();
+}
+function renderBd() {
+  const rows = runData.result[$("#rBd").value] || [];
+  $("#rBdT tbody").innerHTML = rows.length ? rows.map(r => `<tr>${td(esc(r.key), "l")}${td(r.trades, "num")}${td(N(r.win_rate, 1), "num")}${td(N(r.avg_r), "num " + cls(r.avg_r))}${td(N(r.sum_r, 1), "num " + cls(r.sum_r))}
+    ${td(r.profit_factor ?? "—", "num")}${td(SINR(r.net), "num " + cls(r.net))}${td(SINR(r.eq_net), "num " + cls(r.eq_net))}${td(SINR(r.opt_net), "num " + cls(r.opt_net))}</tr>`).join("") : `<tr><td colspan="9" class="empty">—</td></tr>`;
+}
+function renderTrades() {
+  if (!runData) return;
+  const f = $("#rFilt").value, sd = $("#rSide").value, q = $("#rSym").value.trim().toUpperCase();
+  let t = runData.result.trades.filter(x => (f === "all" || (f === "taken" ? x.taken : !x.taken)) && (!sd || x.side === sd) && (!q || x.sym.includes(q)));
+  t.sort((a, b) => (a[sortK] > b[sortK] ? 1 : a[sortK] < b[sortK] ? -1 : 0) * sortDir);
+  const shown = t.slice(0, 1500);
+  $("#rTr tbody").innerHTML = shown.length ? shown.map(x => `<tr>${td(x.day, "l")}${td(esc(x.sym), "l")}${td(`<span class="tag ${x.side.toLowerCase()}">${x.side}</span>`, "l")}${td(x.entry_t, "l")}
+    ${td(N(x.entry), "num")}${td(N(x.stop_pct), "num")}${td(N(x.move_pct), "num")}${td(x.exit_t, "l")}${td(esc(x.exit_reason), "l")}${td(N(x.r_mult), "num " + cls(x.r_mult))}${td(N(x.mfe_r), "num")}
+    ${td(x.eq_qty, "num")}${td(SINR(x.eq_net), "num " + cls(x.eq_net))}${td(x.opt_kind ? `${x.opt_strike} ${x.opt_kind}` : esc(x.opt_note), "l")}${td(x.opt_lots || "—", "num")}
+    ${td(N(x.opt_in), "num")}${td(N(x.opt_out), "num")}${td(SINR(x.opt_net), "num " + cls(x.opt_net))}${td(esc(x.skip).toLowerCase().replaceAll("_", " "), "l mut")}</tr>`).join("")
+    + (t.length > shown.length ? `<tr><td colspan="19" class="empty">${t.length - shown.length} more — download the CSV</td></tr>` : "")
+    : `<tr><td colspan="19" class="empty">No trades</td></tr>`;
+}
+["#rFilt", "#rSide"].forEach(s => $(s).onchange = renderTrades); $("#rSym").oninput = renderTrades;
+$$("#rTr th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; sortDir = sortK === k ? -sortDir : 1; sortK = k; renderTrades(); });
+$("#rApply").onclick = async () => {
+  if (!runData || !confirm("Replace the live strategy settings with this run's settings?")) return;
+  try { await api("/api/config", {method: "PUT", body: {changes: runData.config}}); await getCfgMeta(); toast("Live settings updated"); } catch (e) { toast(e.message, 6000); }
+};
+
+// ---------- start ----------
+async function start() {
+  const me = await fetch("/api/me").then(r => r.json());
+  if (me.auth && !me.authed) return showLogin();
+  $("#login").style.display = "none"; $("#app").style.display = "block";
+  connect();
+  drawChart();
+  setInterval(() => { if (tab === "trades") loadJournal(); }, 30000);
+}
+start();
