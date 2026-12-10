@@ -87,3 +87,10 @@ def test_journal_and_websocket_auth(tmp_path):
         with c2.websocket_connect("/ws") as ws:
             ws.receive_json()
     assert ex.value.code == 4401
+
+
+def test_history_reports_why_backtest_is_blocked(tmp_path):
+    c, e = client(tmp_path)
+    login(c)
+    h = c.get("/api/history").json()
+    assert h["token_ok"] is False and h["coverage"]["candles"] == 0 and "feed_state" in h

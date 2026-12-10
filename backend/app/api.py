@@ -221,7 +221,9 @@ def build_app(engine, settings, history=None, backtests=None, on_startup=None) -
         guard(request)
         st = history.status() if history else {"state": "UNAVAILABLE"}
         return st | {"days": engine.store.candle_days()[-200:], "history_days": settings.history_days,
-                     "tf": settings.history_tf, "universe": len(engine.universe.stocks) if engine.universe else 0}
+                     "tf": settings.history_tf, "universe": len(engine.universe.stocks) if engine.universe else 0,
+                     "token_ok": engine.token_ok, "feed_state": engine.feed_status.get("state"),
+                     "simulated": settings.feed == "sim"}
 
     @app.post("/api/history/download")
     def hist_start(request: Request):

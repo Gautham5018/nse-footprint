@@ -312,11 +312,18 @@ async function loadHistory() {
     $("#hBar").style.width = run && h.total ? (100 * h.done / h.total) + "%" : (c.candles ? "100%" : "0");
     $("#hStat").textContent = run ? `downloading ${h.done}/${h.total} ${h.sym || ""}` : h.state === "IDLE" ? "" : `${h.state.toLowerCase()}${h.finished ? " " + h.finished.slice(0, 16).replace("T", " ") : ""}${h.errors ? ` · ${h.errors} errors` : ""}${h.last_error ? " · " + h.last_error : ""}`;
     $("#hDl").style.display = run ? "none" : ""; $("#hCancel").style.display = run ? "" : "none";
+    let why = "";
+    if (!c.candles && run) why = "Downloading the backtest history now — the Run button unlocks when it finishes.";
+    else if (!c.candles && !h.token_ok && !h.simulated) why = "No historical data yet, and no Kite session today. Log in to Kite in the trading agent — this app picks the session up within a minute, loads the F&O list and downloads ~6 months of 5-minute candles automatically (a few minutes). Backtests run once that finishes.";
+    else if (!c.candles) why = "No historical data yet — press “Download / update”.";
+    else if (!h.token_ok && !h.simulated) why = "Kite session not active today: backtests run on the data already downloaded; updates resume after the next Kite login.";
+    $("#hWhy").style.display = why ? "block" : "none"; $("#hWhy").textContent = why;
+    $("#bRun").disabled = !c.candles; $("#bRun").title = c.candles ? "" : "Needs historical data first";
     if (!$("#bFrom").value && h.days && h.days.length) { $("#bFrom").value = h.days[0]; $("#bTo").value = h.days[h.days.length - 1]; }
     clearTimeout(hTimer); if (run) hTimer = setTimeout(loadHistory, 2000);
   } catch (e) { toast(e.message); }
 }
-$("#hDl").onclick = async () => { try { await api("/api/history/download", {method: "POST"}); loadHistory(); } catch (e) { toast(e.message, 6000); } };
+$("#hDl").onclick = async () => { try { await api("/api/history/download", {method: "POST"}); loadHistory(); } catch (e) { $("#hStat").textContent = e.message; toast(e.message, 6000); } };
 $("#hCancel").onclick = async () => { await api("/api/history/cancel", {method: "POST"}); loadHistory(); };
 
 // ---------- backtest ----------
@@ -330,13 +337,13 @@ $("#bRun").onclick = async () => {
   await ensureBtForm();
   const body = {start: $("#bFrom").value, end: $("#bTo").value, name: $("#bName").value, config: readForm($("#bForm"))};
   if (!body.start || !body.end) return toast("Pick a date range");
-  try { await api("/api/backtest", {method: "POST", body}); pollBt(); } catch (e) { toast(e.message, 6000); }
+  try { await api("/api/backtest", {method: "POST", body}); pollBt(); } catch (e) { $("#bStat").textContent = "Not started: " + e.message; toast(e.message, 6000); }
 };
 $("#bCancel").onclick = async () => { await api("/api/backtest/cancel", {method: "POST"}); };
 async function pollBt() {
   const s = await api("/api/backtest");
   const run = s.state === "RUNNING";
-  $("#bRun").disabled = run; $("#bCancel").style.display = run ? "" : "none";
+  $("#bRun").disabled = run || $("#bRun").title !== ""; $("#bCancel").style.display = run ? "" : "none";
   $("#bBar").style.width = run && s.total ? (100 * s.done / s.total) + "%" : s.state === "DONE" ? "100%" : "0";
   $("#bStat").textContent = run ? `running ${s.done}/${s.total} ${s.sym}` : s.state === "ERROR" ? "error: " + s.error : s.state === "IDLE" ? "" : s.state.toLowerCase();
   clearTimeout(bTimer);
