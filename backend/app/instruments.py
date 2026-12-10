@@ -1,58 +1,106 @@
-"""Instrument resolution from the Kite instrument master. Lot sizes, tick sizes and expiries are read, never assumed."""
+"""F&O stock universe and option contracts, built from the Kite instrument master (never hardcoded).
+
+The universe is every NSE equity that has stock options on NFO. For each stock we keep its NSE token, tick size,
+F&O lot size and the listed option contracts (expiry, strike, type, token). A copy is cached in the data dir so the
+backtester can read lot sizes and strike steps without a Kite session.
+"""
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+import json
+from collections import Counter
+from dataclasses import asdict, dataclass, field
 from datetime import date
+from pathlib import Path
 
 
 @dataclass
-class Inst:
-    name: str              # display key, e.g. NIFTY FUT or RELIANCE
-    token: int
-    exchange: str          # NFO / NSE
+class Opt:
     tradingsymbol: str
-    kind: str              # FUT / EQ
+    token: int
+    expiry: str           # YYYY-MM-DD
+    strike: float
+    kind: str             # CE / PE
     lot_size: int
     tick_size: float
-    row: float             # footprint row height in price units
-    expiry: str = ""
-
-    def to_dict(self):
-        return asdict(self)
 
 
-NICE = [0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 25, 50]
+@dataclass
+class Stock:
+    sym: str
+    token: int
+    tick_size: float
+    lot_size: int
+    options: list[Opt] = field(default_factory=list)
+
+    def strike_step(self) -> float | None:
+        """Most common gap between neighbouring strikes of the nearest expiry."""
+        if not self.options:
+            return None
+        e = min(o.expiry for o in self.options)
+        ks = sorted({o.strike for o in self.options if o.expiry == e})
+        gaps = [round(b - a, 4) for a, b in zip(ks, ks[1:]) if b > a]
+        return Counter(gaps).most_common(1)[0][0] if gaps else None
+
+    def expiries(self) -> list[str]:
+        return sorted({o.expiry for o in self.options})
+
+    def pick_option(self, side: str, spot: float, today: date, roll_days: int) -> Opt | None:
+        """ATM option for a signal: CE for LONG, PE for SHORT, nearest expiry at least `roll_days` away."""
+        kind = "CE" if side == "LONG" else "PE"
+        exps = [e for e in self.expiries() if (date.fromisoformat(e) - today).days >= roll_days]
+        if not exps:
+            return None
+        cands = [o for o in self.options if o.expiry == exps[0] and o.kind == kind]
+        if not cands:
+            return None
+        return min(cands, key=lambda o: (abs(o.strike - spot), o.strike))
 
 
-def auto_row(price: float, tick: float, target_frac: float = 0.0005) -> float:
-    """Row ≈ 0.05% of price, snapped to a 'nice' multiple of the tick size."""
-    want = max(price * target_frac, tick)
-    for n in NICE:
-        if n >= want - 1e-9 and abs(round(n / tick) * tick - n) < 1e-9:
-            return n
-    return NICE[-1]
+class Universe:
+    def __init__(self, stocks: dict[str, Stock], as_of: str):
+        self.stocks, self.as_of = stocks, as_of
 
+    @classmethod
+    def from_masters(cls, nfo: list[dict], nse: list[dict], today: date) -> "Universe":
+        eq = {r["tradingsymbol"]: r for r in nse if r.get("segment") == "NSE" and r.get("instrument_type") == "EQ"}
+        stocks: dict[str, Stock] = {}
+        for r in nfo:
+            name = r.get("name")
+            if name not in eq or r.get("segment") != "NFO-OPT" or not r.get("expiry"):
+                continue
+            exp = r["expiry"] if isinstance(r["expiry"], date) else date.fromisoformat(str(r["expiry"])[:10])
+            if exp < today:
+                continue
+            e = eq[name]
+            st = stocks.get(name)
+            if st is None:
+                st = stocks[name] = Stock(name, int(e["instrument_token"]), float(e["tick_size"]), int(r["lot_size"]))
+            st.options.append(Opt(r["tradingsymbol"], int(r["instrument_token"]), exp.isoformat(), float(r["strike"]),
+                                  r["instrument_type"], int(r["lot_size"]), float(r["tick_size"])))
+        for st in stocks.values():                      # keep the two nearest expiries (memory)
+            keep = set(st.expiries()[:2])
+            st.options = [o for o in st.options if o.expiry in keep]
+        return cls(stocks, today.isoformat())
 
-def resolve(nfo: list[dict], nse: list[dict], index_futs: list[str], stocks: list[str], ltp: dict,
-            row_override, today: date) -> list[Inst]:
-    out = []
-    for u in index_futs:
-        futs = [r for r in nfo if r.get("segment") == "NFO-FUT" and r.get("name") == u and r["expiry"] and r["expiry"] >= today]
-        if not futs:
-            continue
-        f = min(futs, key=lambda r: r["expiry"])
-        tick = float(f["tick_size"])
-        px = ltp.get(f["instrument_token"], 0) or 0
-        row = row_override(u) or auto_row(px or 20000, tick)
-        out.append(Inst(f"{u} FUT", int(f["instrument_token"]), "NFO", f["tradingsymbol"], "FUT", int(f["lot_size"]), tick, row,
-                        str(f["expiry"])))
-    by_sym = {r["tradingsymbol"]: r for r in nse if r.get("segment") == "NSE" and r.get("instrument_type") == "EQ"}
-    for s in stocks:
-        r = by_sym.get(s)
-        if not r:
-            continue
-        tick = float(r["tick_size"])
-        px = ltp.get(r["instrument_token"], 0) or 0
-        row = row_override(s) or auto_row(px or 1000, tick)
-        out.append(Inst(s, int(r["instrument_token"]), "NSE", s, "EQ", 1, tick, row))
-    return out
+    def save(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"as_of": self.as_of, "stocks": [asdict(s) for s in self.stocks.values()]}))
+
+    @classmethod
+    def load(cls, path: Path) -> "Universe | None":
+        if not path.exists():
+            return None
+        d = json.loads(path.read_text())
+        stocks = {}
+        for s in d["stocks"]:
+            opts = [Opt(**o) for o in s.pop("options")]
+            stocks[s["sym"]] = Stock(**s, options=opts)
+        return cls(stocks, d["as_of"])
+
+    def select(self, universe: str, custom: list[str]) -> list[Stock]:
+        if universe == "custom" and custom:
+            return [self.stocks[s] for s in custom if s in self.stocks]
+        return sorted(self.stocks.values(), key=lambda s: s.sym)
+
+    def by_token(self) -> dict[int, Stock]:
+        return {s.token: s for s in self.stocks.values()}

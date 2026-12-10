@@ -2,151 +2,167 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OrderFlow — Footprint</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>POC Break — NSE F&amp;O</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<div id="login" class="login" hidden>
-  <form id="loginForm" class="card login-card">
-    <div class="brand"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4C9AFF" stroke-width="2" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg><b>OrderFlow</b></div>
-    <label>Username <input name="username" autocomplete="username" required></label>
-    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
-    <button class="btn primary" type="submit">Sign in</button>
-    <p id="loginErr" class="err" role="alert"></p>
-  </form>
+<div id="login" class="login card" style="display:none">
+  <h3>POC Break — sign in</h3>
+  <div class="field"><label>Username</label><input id="lu" autocomplete="username"></div>
+  <div class="field" style="margin-top:8px"><label>Password</label><input id="lp" type="password" autocomplete="current-password"></div>
+  <div class="row" style="margin-top:12px"><button class="primary" id="lbtn">Sign in</button><span id="lerr" class="dn"></span></div>
 </div>
 
-<div id="app" class="app" hidden>
-  <header class="topbar">
-    <div class="brand"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4C9AFF" stroke-width="2" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg><b>OrderFlow</b></div>
-    <label class="field">Instrument <select id="sym" aria-label="Instrument"></select></label>
-    <div class="seg" role="group" aria-label="Timeframe" id="tfs"></div>
-    <span class="muted small" id="rowInfo"></span>
-    <div class="grow"></div>
-    <span id="feed" class="pill">connecting…</span>
-    <div class="seg mode" role="group" aria-label="Execution mode">
-      <button id="mPaper" class="on">Paper</button><button id="mLive">Live</button>
-    </div>
-    <label class="switch"><input type="checkbox" id="auto"><span>Auto-trade signals</span></label>
-    <label class="switch"><input type="checkbox" id="alerts"><span>Alerts</span></label>
-    <div class="ltp"><span id="ltp" class="mono">—</span><span id="ltpTime" class="muted small mono"></span></div>
-  </header>
-
-  <div id="banner" class="banner" hidden></div>
-
-  <div class="main">
-    <section class="chart card" aria-label="Footprint chart">
-      <div class="chart-head">
-        <h2>Footprint <span class="muted small">sell × buy volume per row · side estimated from ticks</span></h2>
-        <div class="legend small">
-          <span><i style="background:#1F4E8C"></i>Buy imbalance</span>
-          <span><i style="background:#8A4316"></i>Sell imbalance</span>
-          <span><i class="outline"></i>POC</span>
-          <span><i style="background:#3A2E5C"></i>Signal zone</span>
-          <span><i class="dot"></i>Depth refill</span>
-        </div>
-        <div class="seg small" role="group" aria-label="Zoom">
-          <button id="zOut" aria-label="Zoom out">−</button><button id="zFit" aria-label="Follow price">Follow</button><button id="zIn" aria-label="Zoom in">+</button>
-        </div>
-      </div>
-      <div class="canvas-wrap" id="cw"><canvas id="fp"></canvas><div id="tip" class="tip" hidden></div></div>
-    </section>
-
-    <aside class="side">
-      <section class="card" aria-label="Signals">
-        <div class="row-between"><h2>Signals</h2><span class="muted small" id="sigCount"></span></div>
-        <div id="signals" class="list"></div>
-      </section>
-
-      <section class="card" aria-label="Order entry">
-        <h2>Order <span id="modeTag" class="tag paper">PAPER</span></h2>
-        <div class="order">
-          <label class="field small">Stop <input id="stopRows" type="number" min="1" max="30" value="6" aria-label="Stop in rows"> rows</label>
-          <span class="muted small" id="stopPts"></span>
-        </div>
-        <div class="row2">
-          <button class="btn buy" id="buyBtn">Buy</button>
-          <button class="btn sell" id="sellBtn">Sell</button>
-        </div>
-        <p class="muted small" id="sizeNote"></p>
-      </section>
-
-      <section class="card" aria-label="Positions">
-        <div class="row-between"><h2>Positions</h2><span id="pnl" class="mono"></span></div>
-        <div id="positions" class="list"></div>
-        <button class="btn kill" id="killBtn">Kill switch · flatten all</button>
-      </section>
-
-      <section class="card" aria-label="Market depth">
-        <div class="row-between"><h2>Depth</h2><span class="muted small">5 levels</span></div>
-        <div id="depth"></div>
-        <div class="press"><div class="row-between small"><span>Buy qty <b id="tbq" class="mono buyc"></b></span><span>Sell qty <b id="tsq" class="mono sellc"></b></span></div>
-          <div class="bar2"><div id="tbqBar"></div></div></div>
-      </section>
-    </aside>
+<div id="app" style="display:none">
+<header>
+  <div class="bar">
+    <span class="brand">POC Break</span>
+    <span class="pill" id="feed"><span class="dot"></span><span>—</span></span>
+    <span class="pill" id="clock">—</span>
+    <span class="spacer"></span>
+    <span class="pill" id="pnl">Day P&amp;L —</span>
+    <div class="segs" id="modeSeg"><button data-m="paper">Paper</button><button data-m="live">Live</button></div>
+    <label class="pill"><input type="checkbox" id="auto"> Auto-trade</label>
+    <button class="danger" id="kill">Kill switch</button>
+    <button id="resume" style="display:none">Resume</button>
   </div>
+  <div id="simBanner" class="banner" style="display:none">SIMULATED FEED — synthetic ticks for testing the screen, not market data</div>
+  <div id="killBanner" class="banner" style="display:none;background:#3a1414;color:#ffb4ae">Kill switch active for today — entries blocked, paper mode</div>
+  <nav class="tabs">
+    <button data-t="live" class="on">Live</button>
+    <button data-t="trades">Trades &amp; P&amp;L</button>
+    <button data-t="bt">Backtest</button>
+    <button data-t="cfg">Strategy settings</button>
+  </nav>
+</header>
 
-  <section class="card bottom">
-    <div class="tabs" role="tablist">
-      <button role="tab" aria-selected="true" data-tab="pnl">P&amp;L</button>
-      <button role="tab" aria-selected="false" data-tab="journal">Journal</button>
-      <button role="tab" aria-selected="false" data-tab="backtest">Backtest</button>
-      <button role="tab" aria-selected="false" data-tab="events">Events</button>
-      <button role="tab" aria-selected="false" data-tab="rules">Setups</button>
-    </div>
-    <div id="tab-pnl" class="tabpane">
-      <div class="controls">
-        <div class="seg small" role="group" aria-label="Mode" id="pnlMode"><button data-v="paper" class="on">Paper</button><button data-v="live">Live</button><button data-v="all">All</button></div>
-        <div class="seg small" role="group" aria-label="Period" id="pnlPer"><button data-v="daily" class="on">Daily</button><button data-v="weekly">Weekly</button><button data-v="monthly">Monthly</button></div>
-        <span class="muted small">Gross P&amp;L, before brokerage, STT, exchange charges and GST.</span>
+<main>
+<!-- LIVE -->
+<section class="tab on" id="t-live">
+  <div class="grid g2">
+    <div class="grid">
+      <div class="card">
+        <h3><span id="chTitle">Select a stock from the scanner</span><span class="spacer"></span><span class="mut" id="chInfo"></span></h3>
+        <div class="chartwrap"><canvas id="chart" height="380"></canvas><div class="tip" id="chTip"></div></div>
+        <div class="legend"><span><i style="background:#f0b429"></i>POC (dynamic FRVP from 09:15)</span><span><i style="background:#4c9aff55"></i>Value area 70%</span><span><i style="background:#26a269"></i>Long signal</span><span><i style="background:#e5534b"></i>Short signal</span><span><i style="background:#d29922"></i>Stop</span></div>
       </div>
-      <div id="pnlBody"></div>
-    </div>
-    <div id="tab-journal" class="tabpane" hidden></div>
-    <div id="tab-backtest" class="tabpane" hidden>
-      <p class="muted small" style="margin:0 0 10px">Replays ticks this app recorded through the same setups, risk limits and paper fills (Auto-trade on). Kite has no historical tick or depth data, so only recorded days can be tested; the list grows every trading day.</p>
-      <div class="bt-form">
-        <fieldset><legend>Recorded days</legend><div id="btDays" class="checks"></div></fieldset>
-        <fieldset><legend>Setups</legend><div id="btSetups" class="checks"></div></fieldset>
-        <fieldset><legend>Settings</legend>
-          <label class="field small">Signal timeframe <select id="btTf"><option value="1">1m</option><option value="3" selected>3m</option><option value="5">5m</option><option value="15">15m</option></select></label>
-          <label class="field small">Risk / trade ₹ <input id="btRisk" type="number" min="100" step="100"></label>
-          <label class="field small">Daily loss limit ₹ <input id="btLoss" type="number" min="100" step="100"></label>
-          <div class="row2"><button class="btn primary" id="btRun">Run backtest</button><button class="btn" id="btCancel">Cancel</button></div>
-          <p class="small" id="btStatus" role="status"></p>
-        </fieldset>
-      </div>
-      <div id="btResult"></div>
-    </div>
-    <div id="tab-events" class="tabpane" hidden></div>
-    <div id="tab-rules" class="tabpane" hidden>
-      <div class="rules">
-        <div><b>Absorption</b><p>Heavy aggressive selling (buying) into the low (high) of the last 3 bars, the level holds, the bid (ask) refills, and the next bar flips delta. Stop one row beyond the level.</p></div>
-        <div><b>Stacked imbalance</b><p>3+ consecutive diagonal imbalance rows (≥3:1) in one bar with delta in the same direction. Stop beyond the stack.</p></div>
-        <div><b>Delta divergence</b><p>New low (high) versus the last 10 bars while cumulative delta is higher (lower) than at the prior extreme; confirmed by the next bar.</p></div>
-        <div><b>Exhaustion</b><p>After 3 bars one way, the extreme row trades very little volume (≤15% of the bar's average row) and delta flips next bar.</p></div>
-        <div><b>Initiative breakout</b><p>Close through the 15-minute opening range with delta ≥2× and volume ≥1.5× the 20-bar average.</p></div>
-        <div><b>Exits</b><p>T1 at 1.5R books half (if size allows) and moves the stop to breakeven; T2 at 3R. Square-off 15:15. Live: exchange-side stop-limit order protects every position.</p></div>
+      <div class="card">
+        <h3>Scanner <span class="mut" id="scanCount"></span><span class="spacer"></span>
+          <label class="mut" style="font-weight:400"><input type="checkbox" id="onlyActive" checked> setups only</label></h3>
+        <div class="tw" style="max-height:440px"><table id="scan"><thead><tr>
+          <th class="l">Stock</th><th class="num">LTP</th><th class="num">Chg %</th><th class="num">Early drop</th><th class="num">Early rise</th>
+          <th class="num">POC</th><th class="num">vs POC</th><th class="l">Long</th><th class="l">Short</th></tr></thead><tbody></tbody></table></div>
       </div>
     </div>
-  </section>
+    <div class="grid" style="align-content:start">
+      <div class="card">
+        <h3>Day</h3>
+        <div class="kpis" id="dayKpis"></div>
+        <p class="note" id="dayNote"></p>
+      </div>
+      <div class="card">
+        <h3>Signals today</h3>
+        <div class="sigs" id="sigs"><div class="empty">No signals yet</div></div>
+      </div>
+      <div class="card">
+        <h3>Open positions</h3>
+        <div class="tw"><table id="openT"><thead><tr><th class="l">Stock</th><th class="l">Side</th><th class="l">Instrument</th><th class="num">Qty</th>
+          <th class="num">Entry</th><th class="num">Spot</th><th class="num">Stop</th><th class="num">R</th><th class="num">P&amp;L</th><th></th></tr></thead><tbody></tbody></table></div>
+      </div>
+      <div class="card">
+        <h3>Closed today</h3>
+        <div class="tw"><table id="closedT"><thead><tr><th class="l">Stock</th><th class="l">Side</th><th class="l">Inst</th><th class="num">Entry</th><th class="num">Exit</th><th class="l">Reason</th><th class="num">Net</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- TRADES -->
+<section class="tab" id="t-trades">
+  <div class="row" style="margin-bottom:10px"><div class="segs" id="jSeg"><button data-m="all" class="on">All</button><button data-m="paper">Paper</button><button data-m="live">Live</button></div>
+    <div class="segs" id="pSeg"><button data-p="daily" class="on">Daily</button><button data-p="weekly">Weekly</button><button data-p="monthly">Monthly</button></div></div>
+  <div class="card" style="margin-bottom:12px"><div class="kpis" id="jKpis"></div></div>
+  <div class="grid g2">
+    <div class="card"><h3>Cumulative net P&amp;L</h3><div class="chartwrap"><canvas id="jCurve" height="240"></canvas><div class="tip" id="jTip"></div></div></div>
+    <div class="card"><h3>By period</h3><div class="tw" style="max-height:280px"><table id="jPer"><thead><tr><th class="l">Period</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Net</th><th class="num">Cumulative</th></tr></thead><tbody></tbody></table></div></div>
+  </div>
+  <div class="card" style="margin-top:12px"><h3>By side and instrument</h3><div class="tw"><table id="jGrp"><thead><tr><th class="l">Side</th><th class="l">Instrument</th><th class="l">Mode</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">Profit factor</th><th class="num">Net</th></tr></thead><tbody></tbody></table></div></div>
+  <div class="card" style="margin-top:12px"><h3>Trades</h3><div class="tw"><table id="jTr"><thead><tr><th class="l">Day</th><th class="l">Stock</th><th class="l">Side</th><th class="l">Inst</th><th class="l">Mode</th><th class="l">Contract</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="l">Reason</th><th class="num">Gross</th><th class="num">Charges</th><th class="num">Net</th></tr></thead><tbody></tbody></table></div></div>
+  <div class="grid g2" style="margin-top:12px">
+    <div class="card"><h3>Signal log</h3><div class="tw" style="max-height:360px"><table id="jSig"><thead><tr><th class="l">Day</th><th class="l">Time</th><th class="l">Stock</th><th class="l">Side</th><th class="num">Entry</th><th class="num">Stop %</th><th class="l">Status</th></tr></thead><tbody></tbody></table></div></div>
+    <div class="card"><h3>Events</h3><div class="tw" style="max-height:360px"><table id="jEv"><thead><tr><th class="l">Time</th><th class="l">Event</th><th class="l">Stock</th><th class="l">Details</th></tr></thead><tbody></tbody></table></div></div>
+  </div>
+</section>
+
+<!-- BACKTEST -->
+<section class="tab" id="t-bt">
+  <div class="card" style="margin-bottom:12px">
+    <h3>Historical data <span class="mut" id="hInfo"></span><span class="spacer"></span><button id="hDl">Download / update</button><button id="hCancel" style="display:none">Cancel</button></h3>
+    <div class="row"><div class="progress"><div id="hBar"></div></div><span class="mut" id="hStat"></span></div>
+    <p class="note">Real Kite 5-minute candles for every F&amp;O stock, about 6 months, cached on the server and updated automatically after each close. Needs today's Kite login.</p>
+  </div>
+  <div class="card" style="margin-bottom:12px">
+    <h3>Run a backtest</h3>
+    <div class="row" style="margin-bottom:10px">
+      <div class="field"><label>From</label><input type="date" id="bFrom"></div>
+      <div class="field"><label>To</label><input type="date" id="bTo"></div>
+      <div class="field" style="flex:1;min-width:180px"><label>Name (optional)</label><input id="bName" placeholder="e.g. shorts, 11:00 cutoff, puts"></div>
+      <div class="field"><label>&nbsp;</label><div class="row"><button class="primary" id="bRun">Run backtest</button><button id="bCancel" style="display:none">Cancel</button><button id="bReset" title="Copy the live strategy settings into this form">Load live settings</button></div></div>
+    </div>
+    <div class="row"><div class="progress"><div id="bBar"></div></div><span class="mut" id="bStat"></span></div>
+    <details style="margin-top:8px"><summary>Strategy, exits, sizing and risk settings for this run (changed fields are highlighted)</summary><div id="bForm" style="margin-top:8px"></div></details>
+  </div>
+  <div id="bRes" style="display:none">
+    <div class="card" style="margin-bottom:12px">
+      <h3><span id="rTitle"></span><span class="spacer"></span><a id="rCsv" href="#">Download trades CSV</a><button class="small" id="rApply">Use these settings live</button></h3>
+      <div class="kpis" id="rKpis"></div>
+      <p class="note" id="rNote"></p>
+    </div>
+    <div class="grid g2">
+      <div class="card"><h3>Cumulative net P&amp;L by day</h3>
+        <div class="legend"><span><i style="background:#4c9aff"></i>Chosen instrument</span><span><i style="background:#8b98a7"></i>Equity (MIS)</span><span><i style="background:#c38bff"></i>ATM options (modelled)</span></div>
+        <div class="chartwrap"><canvas id="rCurve" height="260"></canvas><div class="tip" id="rTip"></div></div></div>
+      <div class="card"><h3>Equity vs options (same trades)</h3><div class="tw"><table id="rCmp"><thead><tr><th class="l"></th><th class="num">Equity MIS</th><th class="num">ATM options</th></tr></thead><tbody></tbody></table></div>
+        <h3 style="margin-top:12px">Signal funnel</h3><div class="tw"><table id="rFun"><tbody></tbody></table></div></div>
+    </div>
+    <div class="card" style="margin-top:12px"><h3>Breakdowns <span class="spacer"></span><select id="rBd"></select></h3>
+      <div class="tw"><table id="rBdT"><thead><tr><th class="l">Group</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">Sum R</th><th class="num">Profit factor</th><th class="num">Net (chosen)</th><th class="num">Equity net</th><th class="num">Options net</th></tr></thead><tbody></tbody></table></div></div>
+    <div class="card" style="margin-top:12px"><h3>Trades <span class="spacer"></span>
+      <select id="rFilt"><option value="taken">Taken</option><option value="skipped">Skipped by risk limits</option><option value="all">All</option></select>
+      <select id="rSide"><option value="">Both sides</option><option>LONG</option><option>SHORT</option></select>
+      <input id="rSym" placeholder="Stock" style="width:110px"></h3>
+      <div class="tw"><table id="rTr"><thead><tr>
+        <th class="l sort" data-k="day">Day</th><th class="l sort" data-k="sym">Stock</th><th class="l sort" data-k="side">Side</th><th class="l sort" data-k="entry_t">In</th>
+        <th class="num sort" data-k="entry">Entry</th><th class="num sort" data-k="stop_pct">Stop %</th><th class="num sort" data-k="move_pct">Early move</th>
+        <th class="l sort" data-k="exit_t">Out</th><th class="l sort" data-k="exit_reason">Exit</th><th class="num sort" data-k="r_mult">R</th><th class="num sort" data-k="mfe_r">MFE R</th>
+        <th class="num sort" data-k="eq_qty">Shares</th><th class="num sort" data-k="eq_net">Equity net</th>
+        <th class="l">Option</th><th class="num sort" data-k="opt_lots">Lots</th><th class="num sort" data-k="opt_in">Prem in</th><th class="num sort" data-k="opt_out">Prem out</th><th class="num sort" data-k="opt_net">Option net</th>
+        <th class="l sort" data-k="skip">Skipped</th></tr></thead><tbody></tbody></table></div></div>
+  </div>
+  <div class="card" style="margin-top:12px"><h3>Saved runs</h3>
+    <div class="tw"><table id="runs"><thead><tr><th class="l">#</th><th class="l">Name</th><th class="l">Created</th><th class="l">Inst</th><th class="l">Dir</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">PF</th><th class="num">Max DD</th><th class="num">Net (chosen)</th><th class="num">Equity net</th><th class="num">Options net</th><th></th></tr></thead><tbody></tbody></table></div>
+  </div>
+</section>
+
+<!-- SETTINGS -->
+<section class="tab" id="t-cfg">
+  <div class="card">
+    <h3>Live strategy settings<span class="spacer"></span><button id="cDefaults">Reset to defaults</button><button class="primary" id="cSave">Save</button></h3>
+    <p class="note">These rules drive the live scanner and trading. Saving rebuilds today's setups from today's candles; signals found by that replay are shown but never traded. The backtest form starts from these values.</p>
+    <div id="cForm"></div>
+  </div>
+</section>
+</main>
 </div>
 
-<dialog id="liveDlg" class="dlg">
-  <form method="dialog" id="liveForm">
-    <h2>Switch to LIVE trading</h2>
-    <p>Orders will go to your Zerodha account through Kite. Signals you take, and every signal while Auto-trade is on, will place real orders with real money.</p>
-    <ul id="riskList" class="small"></ul>
-    <label class="field">Type <b class="mono">GO LIVE</b> to confirm <input id="liveConfirm" autocomplete="off"></label>
-    <p id="liveErr" class="err" role="alert"></p>
-    <div class="row2"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn danger" id="liveGo" value="go">Go live</button></div>
-  </form>
-</dialog>
-
-<div id="toast" class="toast" role="status" hidden></div>
+<div class="modal" id="liveModal"><div class="box">
+  <h3>Switch to LIVE trading</h3>
+  <p class="note">Real orders will be placed in your Zerodha account (MIS equity, or ATM option buys) with today's Kite session. Type <b>GO LIVE</b> to confirm.</p>
+  <input id="liveTxt" style="width:100%" placeholder="GO LIVE">
+  <div class="row" style="margin-top:12px;justify-content:flex-end"><button id="liveNo">Cancel</button><button class="danger" id="liveYes">Go live</button></div>
+</div></div>
+<div class="toast" id="toast"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

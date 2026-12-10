@@ -1,5 +1,5 @@
 # Runs on the nse-trading-agent-01 Lightsail host next to the trading agent (project "nta").
-# Joins the agent's network so the agent's Caddy can proxy footprint.<APP_DOMAIN> and so this app can read
+# POC-break app (repo nse-footprint). Joins the agent's network so its Caddy can proxy footprint.<APP_DOMAIN> and so this app can read
 # today's Kite login (read-only SELECT on the agent's kv table) — one daily login for both apps.
 services:
   footprint:

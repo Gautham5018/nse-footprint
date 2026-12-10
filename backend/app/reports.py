@@ -1,5 +1,4 @@
-"""P&L aggregation shared by the live journal and the backtester. Figures are NET of modelled charges (brokerage, STT,
-exchange, stamp, SEBI and GST — see costs.py) for trades closed after the charges fix."""
+"""P&L aggregation for the live/paper journal. Figures are NET of charges (brokerage, STT, exchange, stamp, SEBI, GST)."""
 from __future__ import annotations
 
 from datetime import date
@@ -16,11 +15,12 @@ def _period(day: str, kind: str) -> str:
 
 
 def risk_of(p) -> float:
-    return abs((p.get("entry") or 0) - (p.get("stop0") or p.get("stop") or 0)) * (p.get("units") or 0)
+    return abs((p.get("entry_spot") or 0) - (p.get("stop0") or 0))
 
 
 def pnl_report(closed: list[dict]) -> dict:
     """closed: CLOSED positions (dicts with day, pnl, setup, mode, ...), any order."""
+    closed = [p for p in closed if p.get("qty")]
     closed = sorted(closed, key=lambda p: (p["day"], p.get("closed") or ""))
     out = {}
     for kind in ("daily", "weekly", "monthly"):
@@ -61,22 +61,26 @@ def pnl_report(closed: list[dict]) -> dict:
     return out
 
 
-def setup_stats(closed: list[dict]) -> list[dict]:
+def group_stats(closed: list[dict]) -> list[dict]:
+    """By side × instrument × mode: trades, win rate, P&L, average R (R measured on the underlying)."""
     by = {}
     for p in closed:
-        k = (p["setup"], p.get("mode", ""))
-        g = by.setdefault(k, {"setup": p["setup"], "mode": p.get("mode", ""), "trades": 0, "wins": 0, "pnl": 0.0, "rs": [],
-                              "gross_win": 0.0, "gross_loss": 0.0})
+        if not p.get("qty"):
+            continue
+        k = (p["side"], p.get("instrument", ""), p.get("mode", ""))
+        g = by.setdefault(k, {"side": k[0], "instrument": k[1], "mode": k[2], "trades": 0, "wins": 0, "pnl": 0.0,
+                              "rs": [], "gross_win": 0.0, "gross_loss": 0.0})
         v = p.get("pnl") or 0.0
         g["trades"] += 1
         g["wins"] += v > 0
         g["pnl"] += v
         g["gross_win" if v > 0 else "gross_loss"] += v
         r = risk_of(p)
-        if r:
-            g["rs"].append(v / r)
-    return [{"setup": g["setup"], "mode": g["mode"], "trades": g["trades"], "pnl": round(g["pnl"], 2),
-             "win_rate": round(g["wins"] / g["trades"] * 100, 1),
+        if r and p.get("exit_spot"):
+            sgn = 1 if p["side"] == "LONG" else -1
+            g["rs"].append(sgn * (p["exit_spot"] - p["entry_spot"]) / r)
+    return [{"side": g["side"], "instrument": g["instrument"], "mode": g["mode"], "trades": g["trades"],
+             "pnl": round(g["pnl"], 2), "win_rate": round(g["wins"] / g["trades"] * 100, 1),
              "avg_r": round(sum(g["rs"]) / len(g["rs"]), 2) if g["rs"] else None,
              "profit_factor": round(g["gross_win"] / -g["gross_loss"], 2) if g["gross_loss"] else None}
             for g in sorted(by.values(), key=lambda g: -g["pnl"])]

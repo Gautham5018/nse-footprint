@@ -1,12 +1,17 @@
-"""Configuration. Every value is overridable via environment variables prefixed FP_.
+"""Configuration.
 
-Exchange facts that change (lot sizes, tick sizes, expiries) are never hardcoded: they come from the
+* Settings      — process settings from environment variables prefixed FP_ (Kite, auth, data dir, feed).
+* StrategyConfig — every knob of the POC-break strategy, its exits, sizing, risk limits and charges. Defaults come
+  from FP_ env vars; the live values are edited in the UI and stored in the app database, and the same dataclass
+  drives the backtester, so a backtest and the live engine run the identical rules.
+
+Exchange facts that change (lot sizes, tick sizes, strikes, expiries) are never hardcoded: they come from the
 Kite instrument master at runtime (instruments.py).
 """
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -23,91 +28,240 @@ def env(name: str, default):
     return type(default)(raw)
 
 
-@dataclass(frozen=True)
-class FlowConfig:
-    """Order-flow thresholds used by the footprint builder and the strategies."""
-    imbalance_ratio: float = env("IMBALANCE_RATIO", 3.0)        # diagonal ask/bid ratio
-    imbalance_min_vol: int = env("IMBALANCE_MIN_VOL", 1)          # minimum aggressive volume in the cell (units)
-    # aggressive side must also be >= this fraction of the bar's mean row volume (filters thin-cell noise)
-    imbalance_min_frac: float = env("IMBALANCE_MIN_FRAC", 0.5)
-    stacked_rows: int = env("STACKED_ROWS", 3)                    # consecutive imbalance rows
-    absorption_bars: int = env("ABSORPTION_BARS", 3)
-    absorption_mult: float = env("ABSORPTION_MULT", 2.5)         # zone aggressive vol vs mean row vol
-    absorption_min_refills: int = env("ABSORPTION_MIN_REFILLS", 2)
-    divergence_lookback: int = env("DIVERGENCE_LOOKBACK", 10)
-    exhaustion_frac: float = env("EXHAUSTION_FRAC", 0.15)
-    breakout_delta_mult: float = env("BREAKOUT_DELTA_MULT", 2.0)
-    breakout_vol_mult: float = env("BREAKOUT_VOL_MULT", 1.5)
-    opening_range_min: int = env("OPENING_RANGE_MIN", 15)
-    min_stop_rows: int = env("MIN_STOP_ROWS", 2)
-    max_stop_rows: int = env("MAX_STOP_ROWS", 12)
-    t1_r: float = env("T1_R", 1.5)
-    t2_r: float = env("T2_R", 3.0)
-    require_oi_agreement: bool = env("REQUIRE_OI_AGREEMENT", False)
+# Allowed values for the enumerated settings (validated on every update from the UI or API).
+CHOICES = {
+    "direction": ("both", "long", "short"),
+    "instrument": ("EQ", "OPT"),
+    "stop_mode": ("extreme", "pct", "atr"),
+    "eq_sizing": ("capital", "risk"),
+    "opt_sizing": ("capital", "delta", "lots"),
+    "trail_mode": ("none", "r", "bars"),
+    "universe": ("fno", "custom"),
+}
+
+# Human labels and groups for the UI form; order here is the order on screen.
+SCHEMA = [
+    ("Setup", [
+        ("tf", "Signal timeframe (min)", "int", [1, 3, 5, 15]),
+        ("early_bars", "Early window (first N candles)", "int", None),
+        ("early_move_min_pct", "Early move at least (%)", "float", None),
+        ("early_move_max_pct", "Early move at most (%)", "float", None),
+        ("row_frac_pct", "Profile row size (% of price)", "float", None),
+        ("direction", "Direction", "choice", list(CHOICES["direction"])),
+    ]),
+    ("Entry", [
+        ("entry_start", "First entry at", "time", None),
+        ("entry_end", "Last entry at", "time", None),
+        ("min_bars_before_break", "Min candles before a break", "int", None),
+        ("require_strong", "Require strong break candle", "bool", None),
+        ("strong_body", "Strong: body ≥ fraction of range", "float", None),
+        ("strong_close", "Strong: close in top/bottom fraction", "float", None),
+        ("strong_range_mult", "Strong: range ≥ × median of last 6", "float", None),
+        ("strong_vol_mult", "Strong: or volume ≥ × median of last 6", "float", None),
+        ("one_trade_per_stock", "One trade per stock per day", "bool", None),
+    ]),
+    ("Stop & exits", [
+        ("stop_mode", "Stop", "choice", list(CHOICES["stop_mode"])),
+        ("stop_pct", "Stop % (pct mode)", "float", None),
+        ("stop_atr_mult", "Stop × ATR(14) (atr mode)", "float", None),
+        ("stop_buffer_pct", "Extra buffer beyond stop (%)", "float", None),
+        ("min_stop_pct", "Skip if stop closer than (%)", "float", None),
+        ("max_stop_pct", "Skip if stop wider than (%)", "float", None),
+        ("target_r", "Target (R, 0 = none)", "float", None),
+        ("breakeven_r", "Move stop to entry at (R, 0 = off)", "float", None),
+        ("trail_mode", "Trailing stop", "choice", list(CHOICES["trail_mode"])),
+        ("trail_r", "Trail distance (R, r mode)", "float", None),
+        ("trail_bars", "Trail behind last N candles (bars mode)", "int", None),
+        ("square_off", "Square off at", "time", None),
+    ]),
+    ("Instrument & sizing", [
+        ("instrument", "Trade with", "choice", list(CHOICES["instrument"])),
+        ("eq_sizing", "Equity sizing", "choice", list(CHOICES["eq_sizing"])),
+        ("eq_leverage", "Equity leverage (MIS)", "float", None),
+        ("margin_per_trade", "Margin / premium per trade (₹)", "float", None),
+        ("risk_per_trade", "Risk per trade (₹, risk sizing)", "float", None),
+        ("opt_sizing", "Option sizing", "choice", list(CHOICES["opt_sizing"])),
+        ("opt_lots", "Option lots (lots sizing)", "int", None),
+        ("opt_roll_days", "Use next month if expiry within (days)", "int", None),
+        ("opt_hard_stop_pct", "Live option safety stop (premium −%)", "float", None),
+        ("iv_mult", "Backtest IV = realised vol ×", "float", None),
+        ("iv_floor_pct", "Backtest IV floor (%)", "float", None),
+        ("opt_slippage_pct", "Backtest option slippage per side (%)", "float", None),
+        ("eq_slippage_pct", "Backtest equity slippage per side (%)", "float", None),
+    ]),
+    ("Risk limits", [
+        ("capital", "Total capital (₹)", "float", None),
+        ("max_open_positions", "Max open positions", "int", None),
+        ("max_trades_per_day", "Max trades per day", "int", None),
+        ("max_daily_loss", "Max daily loss (₹)", "float", None),
+        ("max_consecutive_losses", "Stop after N losses in a row", "int", None),
+    ]),
+    ("Universe", [
+        ("universe", "Stocks", "choice", list(CHOICES["universe"])),
+        ("custom_symbols", "Custom list (comma separated)", "text", None),
+        ("min_price", "Ignore stocks below (₹)", "float", None),
+    ]),
+]
 
 
-@dataclass(frozen=True)
-class RiskConfig:
+@dataclass
+class StrategyConfig:
+    # setup
+    tf: int = env("TF", 5)
+    early_bars: int = env("EARLY_BARS", 6)
+    early_move_min_pct: float = env("EARLY_MOVE_MIN_PCT", 1.5)
+    early_move_max_pct: float = env("EARLY_MOVE_MAX_PCT", 10.0)
+    row_frac_pct: float = env("ROW_FRAC_PCT", 0.05)
+    direction: str = env("DIRECTION", "both")
+    # entry
+    entry_start: str = env("ENTRY_START", "09:20")
+    entry_end: str = env("ENTRY_END", "11:00")
+    min_bars_before_break: int = env("MIN_BARS_BEFORE_BREAK", 2)
+    require_strong: bool = env("REQUIRE_STRONG", False)
+    strong_body: float = env("STRONG_BODY", 0.6)
+    strong_close: float = env("STRONG_CLOSE", 0.7)
+    strong_range_mult: float = env("STRONG_RANGE_MULT", 1.3)
+    strong_vol_mult: float = env("STRONG_VOL_MULT", 1.3)
+    one_trade_per_stock: bool = env("ONE_TRADE_PER_STOCK", True)
+    # stop & exits
+    stop_mode: str = env("STOP_MODE", "extreme")
+    stop_pct: float = env("STOP_PCT", 1.0)
+    stop_atr_mult: float = env("STOP_ATR_MULT", 1.5)
+    stop_buffer_pct: float = env("STOP_BUFFER_PCT", 0.0)
+    min_stop_pct: float = env("MIN_STOP_PCT", 0.5)
+    max_stop_pct: float = env("MAX_STOP_PCT", 1.5)
+    target_r: float = env("TARGET_R", 0.0)
+    breakeven_r: float = env("BREAKEVEN_R", 0.0)
+    trail_mode: str = env("TRAIL_MODE", "none")
+    trail_r: float = env("TRAIL_R", 1.0)
+    trail_bars: int = env("TRAIL_BARS", 3)
+    square_off: str = env("SQUARE_OFF", "15:15")
+    # instrument & sizing
+    instrument: str = env("INSTRUMENT", "EQ")
+    eq_sizing: str = env("EQ_SIZING", "capital")
+    eq_leverage: float = env("EQ_LEVERAGE", 5.0)
+    margin_per_trade: float = env("MARGIN_PER_TRADE", 25_000.0)
+    risk_per_trade: float = env("RISK_PER_TRADE", 1_000.0)
+    opt_sizing: str = env("OPT_SIZING", "capital")
+    opt_lots: int = env("OPT_LOTS", 1)
+    opt_roll_days: int = env("OPT_ROLL_DAYS", 3)
+    opt_hard_stop_pct: float = env("OPT_HARD_STOP_PCT", 40.0)
+    iv_mult: float = env("IV_MULT", 1.15)
+    iv_floor_pct: float = env("IV_FLOOR_PCT", 25.0)
+    opt_slippage_pct: float = env("OPT_SLIPPAGE_PCT", 0.5)
+    eq_slippage_pct: float = env("EQ_SLIPPAGE_PCT", 0.02)
+    # risk limits
     capital: float = env("CAPITAL", 100_000.0)
-    risk_per_trade: float = env("RISK_PER_TRADE", 2_000.0)       # rupees at stop
-    max_daily_loss: float = env("MAX_DAILY_LOSS", 5_000.0)       # rupees, realised + open
-    max_open_positions: int = env("MAX_OPEN_POSITIONS", 2)
-    max_trades_per_day: int = env("MAX_TRADES_PER_DAY", 6)
-    max_consecutive_losses: int = env("MAX_CONSECUTIVE_LOSSES", 3)
-    equity_leverage: float = env("EQUITY_LEVERAGE", 5.0)          # MIS cap for share sizing
-    no_entries_before: str = env("NO_ENTRIES_BEFORE", "09:20")
-    no_entries_after: str = env("NO_ENTRIES_AFTER", "14:45")
-    square_off_at: str = env("SQUARE_OFF_AT", "15:15")
-    slippage_ticks: int = env("SLIPPAGE_TICKS", 1)
-    stop_limit_buffer_pct: float = env("STOP_LIMIT_BUFFER_PCT", 0.5)
-    # ---- charges (percent of turnover unless noted); P&L is booked NET of these ----
-    charges_enabled: bool = env("CHARGES_ENABLED", True)
-    brokerage_per_order: float = env("BROKERAGE_PER_ORDER", 20.0)  # ₹, capped
-    brokerage_pct: float = env("BROKERAGE_PCT", 0.03)
-    fut_stt_sell_pct: float = env("FUT_STT_SELL_PCT", 0.05)       # from 1-Apr-2026
-    eq_stt_sell_pct: float = env("EQ_STT_SELL_PCT", 0.025)         # equity intraday
-    fut_exch_pct: float = env("FUT_EXCH_PCT", 0.00173)
+    max_open_positions: int = env("MAX_OPEN_POSITIONS", 4)
+    max_trades_per_day: int = env("MAX_TRADES_PER_DAY", 8)
+    max_daily_loss: float = env("MAX_DAILY_LOSS", 5_000.0)
+    max_consecutive_losses: int = env("MAX_CONSECUTIVE_LOSSES", 4)
+    # universe
+    universe: str = env("UNIVERSE", "fno")
+    custom_symbols: str = env("CUSTOM_SYMBOLS", "")
+    min_price: float = env("MIN_PRICE", 50.0)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def updated(self, changes: dict) -> "StrategyConfig":
+        """New config with `changes` applied, coerced to each field's type and validated. Raises ValueError."""
+        types = {f.name: f.type for f in fields(self)}
+        d = self.to_dict()
+        for k, v in (changes or {}).items():
+            if k not in types:
+                raise ValueError(f"unknown setting {k}")
+            cur = d[k]
+            try:
+                if isinstance(cur, bool):
+                    v = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
+                elif isinstance(cur, int):
+                    v = int(float(v))
+                elif isinstance(cur, float):
+                    v = float(v)
+                else:
+                    v = str(v).strip()
+            except (TypeError, ValueError):
+                raise ValueError(f"{k}: bad value {v!r}")
+            d[k] = v
+        cfg = StrategyConfig(**d)
+        cfg.validate()
+        return cfg
+
+    def validate(self):
+        for k, opts in CHOICES.items():
+            if getattr(self, k) not in opts:
+                raise ValueError(f"{k} must be one of {', '.join(opts)}")
+        for k in ("entry_start", "entry_end", "square_off"):
+            hm(getattr(self, k))
+        if self.tf not in (1, 3, 5, 15):
+            raise ValueError("tf must be 1, 3, 5 or 15")
+        if not (1 <= self.early_bars <= 60):
+            raise ValueError("early_bars must be 1–60")
+        if self.early_move_min_pct < 0 or self.early_move_max_pct < self.early_move_min_pct:
+            raise ValueError("early move range is invalid")
+        if not (0.005 <= self.row_frac_pct <= 1):
+            raise ValueError("row_frac_pct must be 0.005–1")
+        if self.min_stop_pct < 0 or self.max_stop_pct <= self.min_stop_pct:
+            raise ValueError("stop band is invalid")
+        if self.eq_leverage <= 0 or self.eq_leverage > 5:
+            raise ValueError("eq_leverage must be in (0, 5]")
+        for k in ("margin_per_trade", "risk_per_trade", "capital", "max_daily_loss"):
+            if getattr(self, k) <= 0:
+                raise ValueError(f"{k} must be positive")
+        for k in ("max_open_positions", "max_trades_per_day", "max_consecutive_losses", "opt_lots", "trail_bars"):
+            if getattr(self, k) < 1:
+                raise ValueError(f"{k} must be at least 1")
+        if not (hm(self.entry_start) <= hm(self.entry_end) < hm(self.square_off)):
+            raise ValueError("need entry_start ≤ entry_end < square_off")
+        if not (0 < self.opt_hard_stop_pct <= 100):
+            raise ValueError("opt_hard_stop_pct must be 1–100")
+
+    def symbols(self) -> list[str]:
+        return [s.strip().upper() for s in self.custom_symbols.split(",") if s.strip()]
+
+
+def hm(s: str) -> tuple[int, int]:
+    try:
+        h, m = s.strip().split(":")
+        h, m = int(h), int(m)
+        assert 0 <= h < 24 and 0 <= m < 60
+        return h, m
+    except Exception:
+        raise ValueError(f"bad time {s!r}, use HH:MM")
+
+
+@dataclass(frozen=True)
+class Charges:
+    """Zerodha-style intraday charges, percent of turnover unless noted. Verify against the broker's charge sheet and
+    override via env if they change."""
+    enabled: bool = env("CHARGES_ENABLED", True)
+    brokerage_per_order: float = env("BROKERAGE_PER_ORDER", 20.0)    # ₹ cap (equity) / flat (options)
+    eq_brokerage_pct: float = env("EQ_BROKERAGE_PCT", 0.03)
+    eq_stt_sell_pct: float = env("EQ_STT_SELL_PCT", 0.025)
     eq_exch_pct: float = env("EQ_EXCH_PCT", 0.00297)
-    fut_stamp_buy_pct: float = env("FUT_STAMP_BUY_PCT", 0.002)
     eq_stamp_buy_pct: float = env("EQ_STAMP_BUY_PCT", 0.003)
+    opt_stt_sell_pct: float = env("OPT_STT_SELL_PCT", 0.1)          # on sell premium
+    opt_exch_pct: float = env("OPT_EXCH_PCT", 0.03503)
+    opt_stamp_buy_pct: float = env("OPT_STAMP_BUY_PCT", 0.003)
     sebi_pct: float = env("SEBI_PCT", 0.0001)
     gst_pct: float = env("GST_PCT", 18.0)
-    # stop distance must be >= this multiple of round-trip charges per unit, else the trade is skipped
-    min_r_to_cost: float = env("MIN_R_TO_COST", 3.0)
-    # 1-lot (unsplittable) positions at T1: EXIT books the whole 1.5R; BREAKEVEN keeps the old behaviour
-    single_lot_t1: str = env("SINGLE_LOT_T1", "EXIT")
 
 
 @dataclass(frozen=True)
 class Settings:
     data_dir: str = env("DATA_DIR", "/data")
-    feed: str = env("FEED", "kite")                       # kite | replay | sim
-    replay_date: str = env("REPLAY_DATE", "")             # YYYY-MM-DD for FEED=replay
-    replay_speed: float = env("REPLAY_SPEED", 10.0)
+    feed: str = env("FEED", "kite")                       # kite | sim
     kite_api_key: str = env("KITE_API_KEY", "")
-    kite_api_secret: str = env("KITE_API_SECRET", "")
     kite_access_token: str = env("KITE_ACCESS_TOKEN", "")  # dev override; normally read from the trading agent DB
     nta_database_url: str = env("NTA_DATABASE_URL", "")    # read-only: reuse nse-trading-agent's daily Kite login
-    index_futures: list = field(default_factory=lambda: env("INDEX_FUTURES", ["NIFTY", "BANKNIFTY"]))
-    stocks: list = field(default_factory=lambda: env("STOCKS", ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"]))
-    row_sizes: str = env("ROW_SIZES", "NIFTY=5,BANKNIFTY=10")   # others: auto from price and tick size
-    timeframes: list = field(default_factory=lambda: [int(x) for x in env("TIMEFRAMES", ["1", "3", "5", "15"])])
-    strategy_tf: int = env("STRATEGY_TF", 3)
-    enabled_setups: list = field(default_factory=lambda: env(
-        "SETUPS", ["ABSORPTION", "STACKED_IMBALANCE", "DELTA_DIVERGENCE", "EXHAUSTION", "INITIATIVE_BREAKOUT"]))
+    history_days: int = env("HISTORY_DAYS", 183)           # backtest data kept (5-minute candles)
+    history_tf: int = env("HISTORY_TF", 5)
+    rate_per_sec: float = env("KITE_RATE_PER_SEC", 2.5)    # historical API calls per second (Kite limit is 3)
     app_username: str = env("APP_USERNAME", "gautham")
     app_password_hash: str = env("APP_PASSWORD_HASH", "")  # sha256 hex of the password
     session_secret: str = env("SESSION_SECRET", "dev-secret-change-me")
-    flow: FlowConfig = field(default_factory=FlowConfig)
-    risk: RiskConfig = field(default_factory=RiskConfig)
-
-    def row_size_override(self, name: str) -> float | None:
-        for part in self.row_sizes.split(","):
-            if "=" in part:
-                k, v = part.split("=", 1)
-                if k.strip().upper() == name.upper():
-                    return float(v)
-        return None
+    charges: Charges = field(default_factory=Charges)
 
 
 settings = Settings()

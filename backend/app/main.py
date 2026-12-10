@@ -1,31 +1,35 @@
-"""Process entry: engine + feed supervisor + HTTP/WebSocket API in one process (uvicorn app.main:app)."""
+"""Process entry: engine + feed supervisor + history/backtest jobs + HTTP/WebSocket API (uvicorn app.main:app)."""
 from __future__ import annotations
 
-import json
 import logging
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .api import build_app
+from .backtest import BacktestJob
 from .config import IST, settings
 from .engine import Engine
-from .feeds import KiteFeed, ReplayFeed, SimFeed, nta_token, sim_instruments
-from .instruments import Inst, resolve
-from .store import Store, TickRecorder
+from .feeds import KiteFeed, SimFeed, nta_token, sim_universe
+from .history import KITE_INTERVAL, HistoryJob, _iso, shared_limiter
+from .instruments import Universe
+from .store import Store
+from .strategy import Bar
 
 log = logging.getLogger("main")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+UNIVERSE_FILE = Path(settings.data_dir) / "universe.json"
 
 
 class Supervisor:
     """Keeps the right feed running. For FEED=kite: waits for today's Kite token (from the trading agent's DB or
-    FP_KITE_ACCESS_TOKEN), resolves instruments from the master, starts the WebSocket, restarts on token change."""
+    FP_KITE_ACCESS_TOKEN), loads the F&O universe from the instrument master, warms up today's candles, starts the
+    WebSocket, and refreshes the backtest history after the close."""
 
-    def __init__(self, engine: Engine):
-        self.e = engine
+    def __init__(self, engine: Engine, history: HistoryJob):
+        self.e, self.history = engine, history
         self.feed = None
         self.token = None
         self.started_once = False
@@ -50,21 +54,16 @@ class Supervisor:
 
     def _loop(self):
         if settings.feed == "sim":
-            insts = sim_instruments()
-            self.e.set_instruments(insts)
-            self.feed = SimFeed(insts, self.e.on_ticks, self.status)
+            u = sim_universe()
+            self.e.set_universe(u)
+            self.feed = SimFeed(u, self.e.on_ticks, self.status, speed=float(os.getenv("FP_SIM_SPEED", "60")))
             self.e.clock = self.feed.clock
+            self.e.feed = self.feed
             self.feed.start()
             return
-        if settings.feed == "replay":
-            f = Path(settings.data_dir) / f"instruments-{settings.replay_date}.json"
-            insts = [Inst(**d) for d in json.loads(f.read_text())] if f.exists() else []
-            self.e.set_instruments(insts)
-            self.feed = ReplayFeed(Path(settings.data_dir) / "ticks", settings.replay_date, settings.replay_speed,
-                                   self.e.on_ticks, self.status)
-            self.e.clock = self.feed.clock
-            self.feed.start()
-            return
+        cached = Universe.load(UNIVERSE_FILE)
+        if cached:
+            self.e.set_universe(cached)
         while not self._stop:
             try:
                 tok = settings.kite_access_token or nta_token(settings.nta_database_url)
@@ -82,64 +81,89 @@ class Supervisor:
                 self._start_kite(tok)
             else:
                 self._watchdog()
+                self._after_close_history()
             time.sleep(20)
 
-    def _watchdog(self, now=None, stale_after=180):
-        """Market hours with a valid session but no tick for `stale_after` s → restart the process (fresh ticker,
-        warm-up from today's recording). Returns True if it decided to restart (tests patch _exit)."""
-        now = now or datetime.now(IST)
-        if now.weekday() >= 5 or not ("09:16" <= now.strftime("%H:%M") < "15:29"):
-            return False
-        last = max((st.last.ts for st in self.e.insts.values() if st.last), default=None)
+    def _after_close_history(self):
+        """First run: download the backtest history right away. Then: refresh it after each close."""
+        if not self.e.universe or self.history.running():
+            return
+        syms = [(s.sym, s.token) for s in self.e.universe.stocks.values()]
+        if not self.e.store.candle_coverage()["candles"] and not self.e.store.get("history_first_started"):
+            if self.history.start(self.e.kite, syms)[0]:
+                self.e.store.set("history_first_started", True)
+            return
+        now = datetime.now(IST)
+        if now.weekday() < 5 and now.strftime("%H:%M") >= "15:45" and self.e.store.get("history_auto_day") != now.date().isoformat():
+            ok, _ = self.history.start(self.e.kite, syms)
+            if ok:
+                self.e.store.set("history_auto_day", now.date().isoformat())
+
+    def _watchdog(self, stale_after=180):
+        now = datetime.now(IST)
+        if now.weekday() >= 5 or not ("09:16" <= now.strftime("%H:%M") < "15:29") or self.e.warming:
+            return
+        last = self.e.last_tick
         since = (now - last).total_seconds() if last else (now - self.started_at).total_seconds()
         if since < stale_after:
-            return False
+            return
         log.warning("watchdog: no ticks for %.0fs during market hours — restarting", since)
-        self.e.store.event("WATCHDOG_RESTART", seconds=round(since), feed=self.e.feed_status.get("state"))
+        self.e.store.event("WATCHDOG_RESTART", feed=self.e.feed_status.get("state"))
         if self.feed:
             self.feed.stop()
-        if recorder:
-            recorder.flush()
-        self._exit(3)
-        return True
+        os._exit(3)
 
-    @staticmethod
-    def _exit(code):
-        os._exit(code)
+    def _warmup(self, kite):
+        """Process started after 09:15: rebuild today's 1-minute candles from Kite history (rate-limited)."""
+        now = datetime.now(IST)
+        if now.weekday() >= 5 or now.strftime("%H:%M") < "09:16":
+            return
+        rl = shared_limiter(settings.rate_per_sec)
+        start = now.replace(hour=9, minute=15, second=0, microsecond=0)
+        out = {}
+        stocks = list(self.e.stocks.values())
+        for i, st in enumerate(stocks):
+            self.status("WARMING_UP", f"today's candles {i + 1}/{len(stocks)}")
+            rl.wait()
+            try:
+                rows = kite.historical_data(st.token, start.replace(tzinfo=None), now.replace(tzinfo=None), KITE_INTERVAL[1])
+            except Exception as e:
+                log.warning("warm-up %s: %s", st.sym, e)
+                continue
+            bars = []
+            for r in rows:
+                t = datetime.fromisoformat(_iso(r["date"])).replace(tzinfo=IST)
+                if t + timedelta(minutes=1) <= datetime.now(IST):
+                    bars.append(Bar(t, float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"])))
+            out[st.sym] = bars
+        self.e.warmup(out)
 
     def _start_kite(self, tok):
         from kiteconnect import KiteConnect
         if self.started_once:
-            # KiteTicker runs on Twisted's reactor, which cannot be restarted inside one process. A new day's token
-            # therefore needs a fresh process: exit and let Docker (restart: unless-stopped) start us again; the
-            # new process warms up from today's recorded ticks.
+            # KiteTicker runs on Twisted's reactor, which cannot be restarted inside one process: a new day's token
+            # needs a fresh process. Docker (restart: unless-stopped) starts us again.
             log.warning("new Kite session — restarting the process to open a fresh ticker")
             if self.feed:
                 self.feed.stop()
-            if recorder:
-                recorder.flush()
-            self._exit(3)
+            os._exit(3)
         try:
-            if self.feed:
-                self.feed.stop()
             kite = KiteConnect(api_key=settings.kite_api_key)
             kite.set_access_token(tok)
             self.status("LOADING_INSTRUMENTS")
-            nfo, nse = kite.instruments("NFO"), kite.instruments("NSE")
             today = datetime.now(IST).date()
-            pre = resolve(nfo, nse, settings.index_futures, settings.stocks, {}, settings.row_size_override, today)
-            ltp = {v["instrument_token"]: v["last_price"] for v in kite.ltp([f"{i.exchange}:{i.tradingsymbol}" for i in pre]).values()}
-            insts = resolve(nfo, nse, settings.index_futures, settings.stocks, ltp, settings.row_size_override, today)
-            Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
-            (Path(settings.data_dir) / f"instruments-{today.isoformat()}.json").write_text(json.dumps([i.to_dict() for i in insts]))
-            self.e.set_instruments(insts)
+            u = Universe.from_masters(kite.instruments("NFO"), kite.instruments("NSE"), today)
+            if not u.stocks:
+                raise RuntimeError("no F&O stocks found in the instrument master")
+            u.save(UNIVERSE_FILE)
+            self.e.set_universe(u)
             self.e.attach_live(kite)
-            self.status("WARMING_UP", "rebuilding today's bars from recorded ticks")
-            from .backtest import iter_ticks
-            n = self.e.warmup(iter_ticks(settings.data_dir, today.isoformat()))
-            log.info("warm-up replayed %d recorded ticks", n)
             self.e.token_ok = True
-            self.feed = KiteFeed(settings.kite_api_key, tok, [i.token for i in insts], self.e.on_ticks, self.status)
+            self._warmup(kite)
+            self.feed = KiteFeed(settings.kite_api_key, tok, list(self.e.stocks), self.e.on_ticks, self.status)
+            for t in self.e.opt_tokens:
+                self.feed.full.add(t)
+            self.e.feed = self.feed
             self.feed.start()
             self.started_once = True
             self.token = tok
@@ -149,8 +173,9 @@ class Supervisor:
             self.status("KITE_ERROR", f"{type(e).__name__}: {e}"[:200])
 
 
-store = Store(str(Path(settings.data_dir) / "footprint.db"))
-recorder = TickRecorder(str(Path(settings.data_dir) / "ticks")) if settings.feed == "kite" else None
-engine = Engine(settings, store, recorder)
-supervisor = Supervisor(engine)
-app = build_app(engine, settings, on_startup=supervisor.start)
+store = Store(str(Path(settings.data_dir) / "pocbreak.db"))
+engine = Engine(settings, store)
+history = HistoryJob(store, settings)
+backtests = BacktestJob(store, settings, lambda: engine.universe)
+supervisor = Supervisor(engine, history)
+app = build_app(engine, settings, history, backtests, on_startup=supervisor.start)

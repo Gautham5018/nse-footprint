@@ -1,4 +1,4 @@
-"""The engine: ticks -> order flow -> signals -> (paper | live) execution, with risk gates and a kill switch.
+"""Live engine: ticks → 1-minute candles → signal-timeframe candles → POC-break setups → (paper | live) trades.
 
 Threading: feed callbacks and the 1-second housekeeping timer both run engine code under `self.lock`.
 Live broker calls run on a single-worker executor so ticks are never blocked by REST round-trips.
@@ -7,504 +7,660 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from . import costs
-from .brokers import KiteBroker, PaperBroker
-from .config import IST, Settings
-from .flow import Bar, BarBuilder, Classifier, DepthTracker, Tick, Trade
-from .instruments import Inst
-from .risk import Risk
-from .store import Store, TickRecorder, today
-from .strategies import Signal, evaluate
+from .brokers import KiteBroker, Leg, PaperBroker
+from .candles import CandleBuilder, bucket_start
+from .config import IST, Settings, StrategyConfig
+from .instruments import Stock, Universe
+from .optpricing import bs, implied_vol, years_to
+from .risk import check, eq_qty, in_entry_window, opt_lots, square_off_due
+from .store import Store
+from .strategy import Bar, DaySetup, Exits
 
 log = logging.getLogger("engine")
 
 
-def bar_from_dict(d: dict) -> Bar:
-    b = Bar(start=datetime.fromisoformat(d["t"]), tf=d["tf"], row=d["row"], open=d["o"], high=d["h"], low=d["l"],
-            close=d["c"], volume=d["v"], delta=d["d"], cvd=d["cvd"], oi_open=d.get("oi0", 0), oi_close=d.get("oi", 0),
-            closed=True)
-    for c in d["cells"]:
-        b.cells[c[0]] = [c[1], c[2]]
-        if len(c) > 4 and (c[4] or c[5]):
-            b.refills[c[0]] = [c[4], c[5]]
-    return b
+class TFAggregator:
+    """Groups closed 1-minute candles into signal-timeframe candles anchored at 09:15."""
 
+    def __init__(self, tf: int):
+        self.tf = tf
+        self.cur: Bar | None = None
 
-class InstState:
-    def __init__(self, inst: Inst, tfs: list[int]):
-        self.inst = inst
-        self.cls = Classifier()
-        self.depth = DepthTracker()
-        self.builders = {tf: BarBuilder(tf, inst.row) for tf in tfs}
-        self.last: Tick | None = None
-        self.prev_close = 0.0
-        self.has_depth = False
+    def add(self, m: Bar) -> list[Bar]:
+        out = []
+        b0 = bucket_start(m.t, self.tf)
+        if self.cur is not None and b0 > self.cur.t:
+            out.append(self.cur)
+            self.cur = None
+        if self.cur is None:
+            self.cur = Bar(b0, m.o, m.h, m.l, m.c, m.v)
+        else:
+            c = self.cur
+            c.h, c.l, c.c, c.v = max(c.h, m.h), min(c.l, m.l), m.c, c.v + m.v
+        if self.cur is not None and m.end(1) >= self.cur.end(self.tf):
+            out.append(self.cur)
+            self.cur = None
+        return out
+
+    def flush_due(self, now: datetime, grace_s: float = 5.0) -> Bar | None:
+        if self.cur is not None and now >= self.cur.end(self.tf) + timedelta(seconds=grace_s):
+            b, self.cur = self.cur, None
+            return b
+        return None
 
 
 class Engine:
-    def __init__(self, settings: Settings, store: Store, recorder: TickRecorder | None = None, clock=None):
-        self.s, self.store, self.rec = settings, store, recorder
+    def __init__(self, settings: Settings, store: Store, clock=None):
+        self.s, self.store = settings, store
         self.clock = clock or (lambda: datetime.now(IST))
         self.lock = threading.RLock()
-        self.insts: dict[int, InstState] = {}
-        self.by_name: dict[str, InstState] = {}
-        self.risk = Risk(settings.risk)
-        self.paper = PaperBroker(self.book, settings.risk.slippage_ticks)
+        self.cfg = self._load_cfg()
+        self.universe: Universe | None = None
+        self.stocks: dict[int, Stock] = {}              # token -> stock being scanned
+        self.opt_tokens: dict[int, tuple] = {}          # option token -> (Stock, Opt)
+        self.minute: dict[int, CandleBuilder] = {}
+        self.agg: dict[str, TFAggregator] = {}
+        self.minutes_today: dict[str, list[Bar]] = {}
+        self.setups: dict[str, DaySetup] = {}
+        self.quotes: dict[int, tuple[float, float, float]] = {}   # token -> (bid, ask, ltp)
+        self.exits: dict[int, Exits] = {}
+        self.day: date | None = None
+        self.paper = PaperBroker(self.book, self.cfg.eq_slippage_pct)
         self.live: KiteBroker | None = None
+        self.kite = None
+        self.feed = None
         self.exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="broker")
         self.version = 0
         self.feed_status = {"state": "STARTING", "note": "", "feed": settings.feed}
         self.warming = False
         self.token_ok = False
-        self.stop_breach: dict[int, float] = {}
-        self.last_live_poll = 0.0
+        self.last_tick: datetime | None = None
+        self.open_syms: set[str] = set()
+        self._restore_exits()
+        self._refresh_open()
 
-    # ---------- setup ----------
-    def set_instruments(self, insts: list[Inst]):
+    def _refresh_open(self):
+        self.open_syms = {p["sym"] for p in self.store.open_positions()}
+
+    # ---------- config ----------
+    def _load_cfg(self) -> StrategyConfig:
+        saved = self.store.get("strategy_config")
+        base = StrategyConfig()
+        if saved:
+            try:
+                return base.updated({k: v for k, v in saved.items() if hasattr(base, k)})
+            except ValueError as e:
+                log.warning("saved config invalid (%s) — using defaults", e)
+        return base
+
+    def update_config(self, changes: dict) -> StrategyConfig:
         with self.lock:
-            self.insts = {i.token: InstState(i, self.s.timeframes) for i in insts}
-            self.by_name = {st.inst.name: st for st in self.insts.values()}
-            since = self.clock().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-            for st in self.insts.values():
-                for tf, b in st.builders.items():
-                    rows = self.store.load_bars(st.inst.name, tf, since)
-                    b.bars = [bar_from_dict(d) for d in rows][-b.keep:]
-                    if b.bars:
-                        b.cvd, b.session_day = b.bars[-1].cvd, b.bars[-1].start.date()
+            new = self.cfg.updated(changes)
+            self.store.set("strategy_config", new.to_dict())
+            self.store.event("CONFIG_CHANGED", changes=changes)
+            old = self.cfg
+            self.cfg = new
+            self.paper.slip = new.eq_slippage_pct / 100
+            if (old.universe, old.custom_symbols) != (new.universe, new.custom_symbols) and self.universe:
+                self.set_universe(self.universe)
+            else:
+                self._rebuild_setups()
+            self.version += 1
+            return new
+
+    def _rebuild_setups(self):
+        """Replay today's 1-minute candles into fresh setups (after a config change). Replayed signals are shown but
+        never traded."""
+        self.agg = {}
+        self.setups = {}
+        for sym, mins in self.minutes_today.items():
+            for m in mins:
+                self._feed_minute(sym, m, replay=True)
+
+    # ---------- universe ----------
+    def set_universe(self, u: Universe):
+        with self.lock:
+            self.universe = u
+            sel = u.select(self.cfg.universe, self.cfg.symbols())
+            self.stocks = {s.token: s for s in sel}
+            self.minute = {t: self.minute.get(t) or CandleBuilder(1) for t in self.stocks}
+            keep = {s.sym for s in sel}
+            self.minutes_today = {k: v for k, v in self.minutes_today.items() if k in keep}
+            self._rebuild_setups()
+            for p in self.store.open_positions():
+                if p["instrument"] == "OPT" and p["token"]:
+                    st = u.stocks.get(p["sym"])
+                    opt = next((o for o in st.options if o.token == p["token"]), None) if st else None
+                    if opt:
+                        self.opt_tokens[p["token"]] = (st, opt)
             self.version += 1
 
-    def attach_live(self, kite):
-        self.live = KiteBroker(kite, self.book, stop_buffer_pct=self.s.risk.stop_limit_buffer_pct) if kite else None
+    def stock(self, sym) -> Stock | None:
+        return self.universe.stocks.get(sym) if self.universe else None
 
-    # ---------- state (persisted) ----------
+    def attach_live(self, kite):
+        self.kite = kite
+        self.live = KiteBroker(kite, self.book)
+
+    # ---------- market data ----------
+    def book(self, token):
+        return self.quotes.get(token, (0.0, 0.0, 0.0))
+
+    def ltp(self, token) -> float:
+        return self.quotes.get(token, (0, 0, 0))[2]
+
+    def _new_day(self, d: date):
+        self.day = d
+        self.minutes_today = {}
+        self.setups = {}
+        self.agg = {}
+        for b in self.minute.values():
+            b.cur = None
+        self.store.event("NEW_DAY", day=d.isoformat())
+
+    def warmup(self, minutes: dict[str, list[Bar]]):
+        """Rebuild today's state from historical 1-minute candles (process start after 09:15)."""
+        with self.lock:
+            self.warming = True
+            try:
+                for st in self.stocks.values():
+                    rows = minutes.get(st.sym) or []
+                    for m in rows:
+                        if self.day != m.t.date():
+                            self._new_day(m.t.date())
+                        self.minutes_today.setdefault(st.sym, []).append(m)
+                        self._feed_minute(st.sym, m, replay=True)
+                    if rows:
+                        self.minute[st.token].seed(rows[-1])
+            finally:
+                self.warming = False
+            self.version += 1
+
+    def on_ticks(self, ticks):
+        with self.lock:
+            for t in ticks:
+                self.last_tick = t.ts
+                q = self.quotes.get(t.token, (0.0, 0.0, 0.0))
+                self.quotes[t.token] = (t.bid or q[0], t.ask or q[1], t.ltp or q[2])
+                st = self.stocks.get(t.token)
+                if st is None:
+                    if t.token in self.opt_tokens:
+                        self._check_option_safety(t.token)
+                    continue
+                if self.day != t.ts.date():
+                    self._new_day(t.ts.date())
+                for m in self.minute[t.token].on_tick(t.ts, t.ltp, t.volume):
+                    self._on_minute(st.sym, m)
+                self._manage(st.sym, t.ltp)
+            self.version += 1
+
+    def housekeeping(self):
+        with self.lock:
+            now = self.clock()
+            for tok, b in self.minute.items():
+                m = b.close_due(now)
+                if m is not None:
+                    self._on_minute(self.stocks[tok].sym, m)
+            for sym, a in list(self.agg.items()):
+                bar = a.flush_due(now)
+                if bar is not None:
+                    self._on_bar(sym, bar)
+            if square_off_due(self.cfg, now):
+                for p in self.store.open_positions():
+                    if p["status"] == "OPEN" and p["day"] == now.date().isoformat():
+                        self._exit(p["id"], "SQUARE_OFF")
+            self._expire_pending(now)
+            self._refresh_open()
+            if self.mode == "live" and self.live:
+                self._poll_live_stops()
+
+    # ---------- candles → setups ----------
+    def _on_minute(self, sym, m: Bar):
+        self.minutes_today.setdefault(sym, []).append(m)
+        self._feed_minute(sym, m, replay=False)
+
+    def _feed_minute(self, sym, m: Bar, replay: bool):
+        a = self.agg.get(sym)
+        if a is None:
+            a = self.agg[sym] = TFAggregator(self.cfg.tf)
+        for bar in a.add(m):
+            self._on_bar(sym, bar, replay)
+
+    def _on_bar(self, sym, bar: Bar, replay: bool = False):
+        st = self.stock(sym)
+        su = self.setups.get(sym)
+        if su is None:
+            su = self.setups[sym] = DaySetup(sym, self.cfg, st.tick_size if st else 0.05)
+            if bar.o < self.cfg.min_price:
+                su.done = {"LONG": True, "SHORT": True}
+                su.status = {"LONG": "below min price", "SHORT": "below min price"}
+        sigs = su.on_bar(bar)
+        if not replay:
+            for p in self.store.open_positions():
+                if p["sym"] == sym and p["id"] in self.exits and p["status"] == "OPEN":
+                    ex = self.exits[p["id"]]
+                    before = ex.stop
+                    ex.on_bar_close(bar)
+                    if ex.stop != before:
+                        self.store.update_position(p["id"], stop=ex.stop, best=ex.best)
+                        self._move_live_stop(p, ex.stop)
+        for s in sigs:
+            if replay:
+                continue
+            day = bar.t.date().isoformat()
+            if not s.accepted:
+                self.store.add_signal(day, s, "REJECTED")
+                continue
+            if self.store.get("auto", False) and not self.warming:
+                sid = self.store.add_signal(day, s, "AUTO")
+                self._enter(sid)
+            else:
+                sid = self.store.add_signal(day, s, "PENDING")
+                self.store.event("SIGNAL", sym, side=s.side, at=s.at, entry=s.entry, stop=s.stop, sid=sid)
+
+    def _expire_pending(self, now):
+        for s in self.store.signals(now.date().isoformat(), 50):
+            if s["status"] == "PENDING":
+                at = datetime.fromisoformat(s["at"])
+                if now > at + timedelta(minutes=self.cfg.tf):
+                    self.store.set_signal_status(s["id"], "EXPIRED")
+
+    # ---------- trading ----------
     @property
-    def mode(self):
+    def mode(self) -> str:
         return self.store.get("exec_mode", "paper")
 
     @property
-    def auto(self):
-        return self.store.get("auto", False)
+    def killed(self) -> bool:
+        return self.store.get("killed_day") == self.clock().date().isoformat()
 
-    @property
-    def killed(self):
-        return self.store.get("killed_day") == today()
+    def broker(self, mode=None):
+        return self.live if (mode or self.mode) == "live" and self.live else self.paper
 
     def set_mode(self, mode: str) -> tuple[bool, str]:
         if mode == "live":
-            if not (self.token_ok and self.live):
-                return False, "Kite is not connected for today. Log in to Kite in the trading agent first."
             if self.killed:
-                return False, "Kill switch is active for today. Resume first."
+                return False, "kill switch is active for today"
+            if not (self.token_ok and self.live):
+                return False, "no Kite session today — log in to Kite in the trading agent first"
         self.store.set("exec_mode", mode)
         self.store.event("MODE", mode=mode)
         self.version += 1
-        return True, ""
+        return True, mode
 
     def set_auto(self, on: bool):
         self.store.set("auto", bool(on))
         self.store.event("AUTO", on=bool(on))
-
-    def book(self, token):
-        st = self.insts.get(token)
-        if not st or not st.last:
-            return 0.0, 0.0, 0.0
-        t = st.last
-        return t.best_bid, t.best_ask, t.ltp
-
-    # ---------- ticks ----------
-    def on_ticks(self, ticks: list[Tick]):
-        with self.lock:
-            for t in ticks:
-                st = self.insts.get(t.token)
-                if not st:
-                    continue
-                if t.bids or t.asks:
-                    st.has_depth = True
-                if self.rec and not self.warming:
-                    self.rec.add({"token": t.token, "ts": t.ts.isoformat(), "ltp": t.ltp, "vol": t.volume, "oi": t.oi,
-                                  "tbq": t.total_buy_qty, "tsq": t.total_sell_qty, "lq": t.last_qty,
-                                  "bids": [list(x) for x in t.bids], "asks": [list(x) for x in t.asks]})
-                lt = t.ts.astimezone(IST)
-                if (lt.hour, lt.minute) < (9, 15) or (lt.hour, lt.minute) >= (15, 30):
-                    # pre-open auction / post-close: keep as baseline only, so auction volume is never booked as a trade
-                    st.cls.prev, st.depth.prev, st.last = t, t, t
-                    continue
-                tr = st.cls.on_tick(t)
-                refills = st.depth.on_tick(t, tr)
-                st.last = t
-                if tr:
-                    for tf, b in st.builders.items():
-                        closed = b.on_trade(tr, t.oi)
-                        if closed:
-                            self._on_close(st, tf, closed)
-                        for px, side in refills:
-                            b.note_refill(px, side)
-                self._manage_positions(st)
-
-    def _on_close(self, st: InstState, tf: int, bar: Bar):
-        self.store.save_bar(st.inst.name, tf, bar.to_dict(self.s.flow.imbalance_ratio, self.s.flow.imbalance_min_vol))
         self.version += 1
-        if tf != self.s.strategy_tf or self.warming:
-            return
-        # expire stale manual signals for this instrument
-        for sg in self.store.signals(day=today(), n=50):
-            if sg["sym"] == st.inst.name and sg["status"] == "PENDING":
-                self.store.set_signal_status(sg["id"], "EXPIRED")
-        bars = st.builders[tf].closed_bars()
-        for sig in evaluate(bars, self.s.flow, self.s.enabled_setups, st.has_depth, st.inst.kind == "FUT"):
-            sid = self.store.add_signal(st.inst.name, tf, sig, "PENDING")
-            self.store.event("SIGNAL", st.inst.name, id=sid, setup=sig.setup, side=sig.side, reason=sig.reason)
-            if self.auto:
-                self._enter(st, sig, sid)
 
-    # ---------- entries ----------
     def take_signal(self, sid: int) -> tuple[bool, str]:
         with self.lock:
-            sg = self.store.signal(sid)
-            if not sg or sg["status"] != "PENDING":
-                return False, "Signal is no longer active."
-            st = self.by_name.get(sg["sym"])
-            sig = Signal(sg["setup"], sg["side"], sg["ref"], sg["stop"], sg["t1"], sg["t2"], sg["bar_t"], sg["reason"])
-            return self._enter(st, sig, sid)
+            s = self.store.signal(sid)
+            if not s or s["status"] != "PENDING":
+                return False, "signal is no longer pending"
+            return self._enter(sid)
 
     def skip_signal(self, sid: int):
-        self.store.set_signal_status(sid, "SKIPPED")
-
-    def manual_order(self, name: str, side: str, stop_rows: int) -> tuple[bool, str]:
         with self.lock:
-            st = self.by_name.get(name)
-            if not st or not st.last:
-                return False, "No live price for this instrument yet."
-            px, row = st.last.ltp, st.inst.row
-            sgn = 1 if side == "LONG" else -1
-            stop = px - sgn * stop_rows * row
-            r = abs(px - stop)
-            sig = Signal("MANUAL", side, px, stop, px + sgn * self.s.flow.t1_r * r, px + sgn * self.s.flow.t2_r * r,
-                         self.clock().isoformat(), f"manual {side.lower()} with {stop_rows}-row stop")
-            sid = self.store.add_signal(name, self.s.strategy_tf, sig, "PENDING")
-            return self._enter(st, sig, sid)
+            s = self.store.signal(sid)
+            if s and s["status"] == "PENDING":
+                self.store.set_signal_status(sid, "SKIPPED")
+                self.version += 1
 
-    def _unrealised(self):
-        tot = 0.0
-        for p in self.store.open_positions():
-            st = self.by_name.get(p["sym"])
-            if st and st.last and p["entry"]:
-                sgn = 1 if p["side"] == "LONG" else -1
-                tot += sgn * (st.last.ltp - p["entry"]) * (p["open_units"] or 0)
-        return tot
+    def _option_quote(self, opt) -> tuple[float, float, float]:
+        q = self.quotes.get(opt.token)
+        if q and (q[1] or q[2]):
+            return q
+        if self.s.feed == "sim" and self.feed is not None and hasattr(self.feed, "quote"):
+            q = self.feed.quote(opt.token)
+            self.quotes[opt.token] = q
+            return q
+        if self.kite is not None:
+            k = f"NFO:{opt.tradingsymbol}"
+            d = self.kite.quote([k])[k]
+            dep = d.get("depth") or {}
+            bid = next((float(x["price"]) for x in dep.get("buy", []) if x.get("price")), 0.0)
+            ask = next((float(x["price"]) for x in dep.get("sell", []) if x.get("price")), 0.0)
+            q = (bid, ask, float(d.get("last_price") or 0))
+            self.quotes[opt.token] = q
+            return q
+        return (0.0, 0.0, 0.0)
 
-    def _enter(self, st: InstState, sig: Signal, sid: int) -> tuple[bool, str]:
-        if st is None or st.last is None:
-            return False, "No live price."
+    def _enter(self, sid: int) -> tuple[bool, str]:
+        s = self.store.signal(sid)
         now = self.clock()
-        px = st.last.ltp
-        # price already through the stop or past T1 -> the setup is gone
-        if (sig.side == "LONG" and (px <= sig.stop or px >= sig.t1)) or (sig.side == "SHORT" and (px >= sig.stop or px <= sig.t1)):
-            self.store.set_signal_status(sid, "MOVED_AWAY")
-            return False, "Price moved away from the setup."
-        d = self.risk.check(now, st.inst, px, sig.stop, self.store.open_positions(), self.store.positions(day=today()),
-                            self._unrealised(), self.killed)
-        if not d.ok:
-            self.store.set_signal_status(sid, f"BLOCKED:{d.reason}"[:60])
-            self.store.event("BLOCKED", st.inst.name, signal=sid, reason=d.reason)
-            return False, d.reason
+        cfg = self.cfg
+        st = self.stock(s["sym"])
+        if st is None:
+            self.store.set_signal_status(sid, "REJECTED: unknown stock")
+            return False, "unknown stock"
+        if not in_entry_window(cfg, now) and not self.warming:
+            self.store.set_signal_status(sid, "REJECTED: outside entry window")
+            return False, "outside entry window"
+        spot = self.ltp(st.token) or s["entry"]
+        side, stop = s["side"], s["stop"]
+        if (side == "LONG" and spot <= stop) or (side == "SHORT" and spot >= stop):
+            self.store.set_signal_status(sid, "REJECTED: price already beyond the stop")
+            return False, "price already beyond the stop"
+        q_eq = eq_qty(cfg, spot, stop)
+        if cfg.instrument == "EQ":
+            leg = Leg("NSE", st.sym, st.token, st.tick_size)
+            qty, lots, lot, margin, est_px = q_eq, q_eq, 1, q_eq * spot / cfg.eq_leverage, spot
+            buy_side = "BUY" if side == "LONG" else "SELL"
+        else:
+            opt = st.pick_option(side, spot, now.date(), cfg.opt_roll_days)
+            if opt is None:
+                self.store.set_signal_status(sid, "REJECTED: no option contract")
+                return False, "no option contract"
+            bid, ask, ltp = self._option_quote(opt)
+            prem = ask or ltp
+            if not prem:
+                self.store.set_signal_status(sid, "REJECTED: no option quote")
+                return False, "no option quote"
+            T = years_to(date.fromisoformat(opt.expiry), now)
+            iv = implied_vol(prem, spot, opt.strike, T, opt.kind) or 0.3
+            delta = bs(spot, opt.strike, T, iv, opt.kind)[1]
+            lots = opt_lots(cfg, prem, opt.lot_size, delta, q_eq)
+            lot, qty = opt.lot_size, lots * opt.lot_size
+            margin, est_px = prem * qty, prem
+            leg = Leg("NFO", opt.tradingsymbol, opt.token, opt.tick_size)
+            buy_side = "BUY"
+            self.opt_tokens[opt.token] = (st, opt)
+            if self.feed and hasattr(self.feed, "add_full"):
+                self.feed.add_full(opt.token)
+        if qty <= 0:
+            why = "budget below one lot" if cfg.instrument == "OPT" else "size is zero"
+            self.store.set_signal_status(sid, f"REJECTED: {why}")
+            return False, why
+        day = now.date().isoformat()
+        open_pos = self.store.open_positions()
+        day_pos = [p for p in self.store.positions(day) if p["mode"] == self.mode]
+        dec = check(cfg, st.sym, margin, open_pos, day_pos, self.unrealised(), self.killed)
+        if not dec.ok:
+            self.store.set_signal_status(sid, f"REJECTED: {dec.reason}")
+            self.store.event("RISK_BLOCK", st.sym, reason=dec.reason, sid=sid)
+            return False, dec.reason
         mode = self.mode
-        if mode == "live" and not (self.token_ok and self.live):
-            self.store.set_signal_status(sid, "BLOCKED:NO_KITE_SESSION")
-            return False, "Live mode needs today's Kite session."
-        pid = self.store.add_position(day=today(), sym=st.inst.name, setup=sig.setup, side=sig.side, mode=mode, lots=d.lots,
-                                      units=d.units, open_units=d.units, entry=0.0, stop=sig.stop, stop0=sig.stop, t1=sig.t1, t2=sig.t2,
-                                      status="PENDING", opened=now.isoformat(), signal_id=sid)
-        self.store.set_signal_status(sid, "TAKEN")
-        side = "BUY" if sig.side == "LONG" else "SELL"
+        target = None
+        ex = Exits(side, spot, stop, cfg)
+        if ex.target is not None:
+            target = ex.target
+        pid = self.store.add_position(
+            day=day, sym=st.sym, side=side, mode=mode, instrument=cfg.instrument, tradingsymbol=leg.tradingsymbol,
+            token=leg.token, exchange=leg.exchange, lot_size=lot, lots=lots, qty=qty, entry_spot=spot, stop0=stop,
+            stop=stop, target=target, entry_px=est_px, status="PENDING", opened=now.isoformat(), margin=margin,
+            signal_id=sid, best=spot)
+        self.store.set_signal_status(sid, f"TAKEN #{pid}")
+        self.exits[pid] = ex
+        self.open_syms.add(st.sym)
+        tag = f"PB{pid}"
         if mode == "paper":
-            oid = self.paper.market(st.inst, side, d.units, f"E{pid}")
-            r = self.paper.status(oid)
-            self._filled_entry(pid, r.avg, r.filled, None, oid)
+            self._fill_entry(pid, leg, buy_side, qty, tag, self.paper)
         else:
-            self.exec.submit(self._live_entry, st.inst, pid, side, d.units, sig.stop)
+            self.exec.submit(self._fill_entry, pid, leg, buy_side, qty, tag, self.live)
         self.version += 1
-        return True, f"{mode.upper()} {sig.side} {d.lots} {'lot' if st.inst.kind == 'FUT' else 'sh'}"
+        return True, f"#{pid} {side} {st.sym} {cfg.instrument} qty {qty}"
 
-    def _filled_entry(self, pid, avg, filled, sl_oid, oid):
-        p = self.store.position(pid)
-        self.store.update_position(pid, entry=avg, units=filled, open_units=filled, status="OPEN", sl_order=sl_oid, entry_order=oid)
-        self.store.event("ENTRY", p["sym"], id=pid, mode=p["mode"], side=p["side"], price=avg, units=filled, setup=p["setup"])
-
-    def _live_entry(self, inst, pid, side, units, stop):
+    def _fill_entry(self, pid, leg, side, qty, tag, broker):
         try:
-            oid = self.live.market(inst, side, units, f"FPE{pid}")
-            r = self.live.wait(oid)
-            if r.filled <= 0:
-                with self.lock:
-                    self.store.update_position(pid, status="CANCELLED", exit_reason=f"ENTRY_{r.status}:{r.message}"[:60], closed=self.clock().isoformat(), pnl=0)
-                    self.store.event("ENTRY_FAILED", inst.name, id=pid, status=r.status, message=r.message)
-                return
-            sl = self.live.stop_order(inst, "SELL" if side == "BUY" else "BUY", r.filled, stop, f"FPS{pid}")
-            with self.lock:
-                self._filled_entry(pid, r.avg, r.filled, sl, oid)
+            oid = broker.market(leg, side, qty, tag)
+            r = broker.wait(oid)
         except Exception as e:
-            log.exception("live entry failed")
+            log.exception("entry order failed")
             with self.lock:
-                self.store.update_position(pid, status="ERROR", exit_reason=f"{type(e).__name__}"[:60], closed=self.clock().isoformat(), pnl=0)
-                self.store.event("LIVE_ERROR", inst.name, id=pid, error=str(e)[:300])
-
-    # ---------- exits ----------
-    def _manage_positions(self, st: InstState):
-        if not st.last or self.warming:
+                self.store.update_position(pid, status="CLOSED", exit_reason=f"ORDER_ERROR {type(e).__name__}", pnl=0.0,
+                                           gross=0.0, charges=0.0, closed=self.clock().isoformat(), qty=0)
+                self.exits.pop(pid, None)
             return
-        px = st.last.ltp
-        for p in self.store.open_positions():
-            if p["sym"] != st.inst.name or p["status"] != "OPEN":
-                continue
-            long_ = p["side"] == "LONG"
-            sgn = 1 if long_ else -1
-            move = sgn * (px - p["entry"])
-            self.store.update_position(p["id"], mfe=max(p["mfe"] or 0, move), mae=min(p["mae"] or 0, move))
-            hit_stop = px <= p["stop"] if long_ else px >= p["stop"]
-            hit_t1 = px >= p["t1"] if long_ else px <= p["t1"]
-            hit_t2 = px >= p["t2"] if long_ else px <= p["t2"]
-            if p["mode"] == "paper":
-                if hit_stop:
-                    self._paper_exit(st, p, p["open_units"], "STOP" if not p["t1_done"] else "BREAKEVEN")
-                elif hit_t2:
-                    self._paper_exit(st, p, p["open_units"], "T2")
-                elif hit_t1 and not p["t1_done"]:
-                    step = st.inst.lot_size if st.inst.kind == "FUT" else 1
-                    half = (p["open_units"] // step // 2) * step
-                    if half < step and self.s.risk.single_lot_t1 == "EXIT":
-                        # cannot split: bank the full T1 instead of turning a 1.5R winner into a breakeven scratch
-                        self._paper_exit(st, p, p["open_units"], "T1")
-                        continue
-                    if half >= step:
-                        self._paper_exit(st, p, half, "T1", partial=True)
-                    self.store.update_position(p["id"], t1_done=1, stop=p["entry"])
-                    self.store.event("STOP_TO_BREAKEVEN", p["sym"], id=p["id"])
+        with self.lock:
+            p = self.store.position(pid)
+            if r.status != "COMPLETE" or r.filled <= 0:
+                self.store.update_position(pid, status="CLOSED", exit_reason=f"NOT_FILLED {r.message}"[:80], pnl=0.0,
+                                           gross=0.0, charges=0.0, closed=self.clock().isoformat(), qty=0)
+                self.exits.pop(pid, None)
+                return
+            upd = {"status": "OPEN", "entry_px": r.avg, "qty": r.filled, "entry_order": oid}
+            if p["instrument"] == "EQ":
+                upd["margin"] = r.filled * r.avg / self.cfg.eq_leverage
             else:
-                if hit_stop:
-                    self.stop_breach.setdefault(p["id"], time.time())
+                upd["margin"] = r.filled * r.avg
+            self.store.update_position(pid, **upd)
+            self.store.event("ENTRY", p["sym"], pid=pid, mode=p["mode"], px=r.avg, qty=r.filled)
+        if broker.mode == "live":
+            try:
+                if p["instrument"] == "EQ":
+                    sl_side = "SELL" if p["side"] == "LONG" else "BUY"
+                    sl = broker.stop_order(leg, sl_side, r.filled, p["stop"], f"PS{pid}")
                 else:
-                    self.stop_breach.pop(p["id"], None)
-                if hit_t2:
-                    self._live_exit_async(st, p, p["open_units"], "T2")
-                elif hit_t1 and not p["t1_done"]:
-                    step = st.inst.lot_size if st.inst.kind == "FUT" else 1
-                    if (p["open_units"] // step // 2) * step < step and self.s.risk.single_lot_t1 == "EXIT":
-                        self.store.update_position(p["id"], t1_done=1)
-                        self._live_exit_async(st, p, p["open_units"], "T1")
-                        continue
-                    self.store.update_position(p["id"], t1_done=1)
-                    self.exec.submit(self._live_t1, st.inst, p["id"])
-
-    def _book_exit(self, p, units, px, reason, partial):
-        sgn = 1 if p["side"] == "LONG" else -1
-        st = self.by_name.get(p["sym"])
-        kind = st.inst.kind if st else "FUT"
-        buy_px, sell_px = (p["entry"], px) if sgn > 0 else (px, p["entry"])
-        charges = costs.round_trip(kind, buy_px, sell_px, units, self.s.risk)
-        pnl = sgn * (px - p["entry"]) * units - charges          # NET of brokerage, STT, exchange, stamp, GST
-        realised = (p["realised"] or 0) + pnl
-        left = p["open_units"] - units
-        if partial and left > 0:
-            self.store.update_position(p["id"], open_units=left, realised=realised)
-        else:
-            self.store.update_position(p["id"], open_units=0, realised=realised, pnl=round(realised, 2), status="CLOSED",
-                                       exit_px=px, exit_reason=reason, closed=self.clock().isoformat())
-        self.store.event("EXIT", p["sym"], id=p["id"], reason=reason, price=px, units=units, pnl=round(pnl, 2),
-                         charges=round(charges, 2), mode=p["mode"])
-        self.version += 1
-
-    def _paper_exit(self, st, p, units, reason, partial=False):
-        side = "SELL" if p["side"] == "LONG" else "BUY"
-        r = self.paper.status(self.paper.market(st.inst, side, units, f"X{p['id']}"))
-        self._book_exit(p, units, r.avg, reason, partial)
-
-    def _live_exit_async(self, st, p, units, reason):
-        self.store.update_position(p["id"], status="EXITING")
-        self.exec.submit(self._live_exit, st.inst, p["id"], units, reason)
-
-    def _live_exit(self, inst, pid, units, reason):
-        try:
-            p = self.store.position(pid)
-            if p["sl_order"]:
-                self.live.cancel(p["sl_order"])
-                slr = self.live.status(p["sl_order"])
-                if slr.status == "COMPLETE":            # stop filled first
-                    with self.lock:
-                        self._book_exit(p, slr.filled, slr.avg, "STOP", False)
-                    return
-            side = "SELL" if p["side"] == "LONG" else "BUY"
-            r = self.live.wait(self.live.market(inst, side, units, f"FPX{pid}{reason}"))
-            with self.lock:
-                p = self.store.position(pid)
-                if r.filled > 0:
-                    self._book_exit(p, r.filled, r.avg, reason, False)
-                else:
-                    self.store.update_position(pid, status="OPEN")
-                    self.store.event("EXIT_FAILED", inst.name, id=pid, status=r.status, message=r.message)
-        except Exception as e:
-            log.exception("live exit failed")
-            self.store.event("LIVE_ERROR", inst.name, id=pid, error=str(e)[:300])
-
-    def _live_t1(self, inst, pid):
-        """T1: book half (if >1 lot), then replace the protective stop at breakeven for what is left."""
-        try:
-            p = self.store.position(pid)
-            step = inst.lot_size if inst.kind == "FUT" else 1
-            half = (p["open_units"] // step // 2) * step
-            if p["sl_order"]:
-                self.live.cancel(p["sl_order"])
-            side = "SELL" if p["side"] == "LONG" else "BUY"
-            if half >= step:
-                r = self.live.wait(self.live.market(inst, side, half, f"FPT{pid}"))
+                    sl = broker.stop_order(leg, "SELL", r.filled, r.avg * (1 - self.cfg.opt_hard_stop_pct / 100), f"PS{pid}")
                 with self.lock:
-                    if r.filled > 0:
-                        self._book_exit(self.store.position(pid), r.filled, r.avg, "T1", True)
-            p = self.store.position(pid)
-            sl = self.live.stop_order(inst, side, p["open_units"], p["entry"], f"FPB{pid}")
-            with self.lock:
-                self.store.update_position(pid, stop=p["entry"], sl_order=sl)
-                self.store.event("STOP_TO_BREAKEVEN", inst.name, id=pid)
-        except Exception as e:
-            log.exception("live T1 failed")
-            self.store.event("LIVE_ERROR", inst.name, id=pid, error=str(e)[:300])
+                    self.store.update_position(pid, sl_order=sl)
+            except Exception as e:
+                log.exception("protective stop failed")
+                self.store.event("SL_ORDER_FAILED", p["sym"], pid=pid, error=str(e)[:200])
 
-    def exit_position(self, pid: int, reason="MANUAL") -> tuple[bool, str]:
+    def _move_live_stop(self, p, new_stop):
+        if p["mode"] != "live" or p["instrument"] != "EQ" or not p.get("sl_order") or not self.live:
+            return
+        leg = Leg(p["exchange"], p["tradingsymbol"], p["token"], (self.stock(p["sym"]) or Stock("", 0, 0.05, 1)).tick_size)
+        side = "SELL" if p["side"] == "LONG" else "BUY"
+        self.exec.submit(self._safe, self.live.modify_stop, p["sl_order"], leg, side, new_stop)
+
+    @staticmethod
+    def _safe(fn, *a):
+        try:
+            fn(*a)
+        except Exception:
+            log.exception("broker call failed")
+
+    def _manage(self, sym, ltp):
+        if sym not in self.open_syms:
+            return
+        for p in self.store.open_positions():
+            if p["sym"] != sym or p["status"] != "OPEN":
+                continue
+            ex = self.exits.get(p["id"])
+            if ex is None:
+                continue
+            r = ex.r_of(ltp)
+            if r > (p.get("mfe_r") or 0) or r < (p.get("mae_r") or 0):
+                self.store.update_position(p["id"], mfe_r=max(r, p.get("mfe_r") or 0), mae_r=min(r, p.get("mae_r") or 0))
+            hit = ex.hit(ltp, ltp)
+            if hit:
+                self._exit(p["id"], hit[1], spot=ltp)
+
+    def _check_option_safety(self, token):
+        """Paper option trades: the premium safety stop that live trades get as an exchange SL order."""
+        bid, ask, ltp = self.quotes[token]
+        px = bid or ltp
+        for p in self.store.open_positions():
+            if p["token"] == token and p["status"] == "OPEN" and p["instrument"] == "OPT" and p["mode"] == "paper":
+                if px and px <= p["entry_px"] * (1 - self.cfg.opt_hard_stop_pct / 100):
+                    self._exit(p["id"], "SAFETY_STOP")
+
+    def exit_position(self, pid: int) -> tuple[bool, str]:
         with self.lock:
             p = self.store.position(pid)
             if not p or p["status"] != "OPEN":
-                return False, "Position is not open."
-            st = self.by_name[p["sym"]]
-            if p["mode"] == "paper":
-                self._paper_exit(st, p, p["open_units"], reason)
+                return False, "position is not open"
+            self._exit(pid, "MANUAL")
+            return True, "exiting"
+
+    def _exit(self, pid, reason, spot=None):
+        p = self.store.position(pid)
+        if not p or p["status"] != "OPEN":
+            return
+        self.store.update_position(pid, status="EXITING", exit_reason=reason)
+        st = self.stock(p["sym"])
+        tick = (st.tick_size if st else 0.05) if p["instrument"] == "EQ" else \
+            (self.opt_tokens[p["token"]][1].tick_size if p["token"] in self.opt_tokens else 0.05)
+        leg = Leg(p["exchange"], p["tradingsymbol"], p["token"], tick)
+        side = ("SELL" if p["side"] == "LONG" else "BUY") if p["instrument"] == "EQ" else "SELL"
+        spot = spot or (self.ltp(st.token) if st else 0)
+        if p["mode"] == "live" and self.live:
+            self.exec.submit(self._fill_exit, pid, leg, side, spot, self.live)
+        else:
+            self._fill_exit(pid, leg, side, spot, self.paper)
+
+    def _fill_exit(self, pid, leg, side, spot, broker):
+        p = self.store.position(pid)
+        try:
+            if broker.mode == "live" and p.get("sl_order"):
+                st = broker.status(p["sl_order"])
+                if st.status == "COMPLETE":
+                    return self._close(pid, st.avg, spot, p["exit_reason"] or "STOP")
+                broker.cancel(p["sl_order"])
+            oid = broker.market(leg, side, p["qty"], f"PX{pid}")
+            r = broker.wait(oid)
+            if r.status != "COMPLETE":
+                raise RuntimeError(f"exit not filled: {r.status} {r.message}")
+            self._close(pid, r.avg, spot, p["exit_reason"])
+        except Exception as e:
+            log.exception("exit failed")
+            with self.lock:
+                self.store.update_position(pid, status="OPEN", note=f"exit failed: {e}"[:200])
+                self.store.event("EXIT_FAILED", p["sym"], pid=pid, error=str(e)[:200])
+
+    def _close(self, pid, px, spot, reason):
+        with self.lock:
+            p = self.store.position(pid)
+            q = p["qty"]
+            if p["instrument"] == "EQ":
+                sgn = 1 if p["side"] == "LONG" else -1
+                gross = sgn * (px - p["entry_px"]) * q
+                buy, sell = (p["entry_px"], px) if sgn > 0 else (px, p["entry_px"])
+                ch = costs.round_trip("EQ", buy, sell, q, self.s.charges)
             else:
-                self._live_exit_async(st, p, p["open_units"], reason)
-            return True, ""
+                gross = (px - p["entry_px"]) * q
+                ch = costs.round_trip("OPT", p["entry_px"], px, q, self.s.charges)
+            self.store.update_position(pid, status="CLOSED", exit_px=px, exit_spot=spot, closed=self.clock().isoformat(),
+                                       gross=round(gross, 2), charges=round(ch, 2), pnl=round(gross - ch, 2),
+                                       exit_reason=reason)
+            self.exits.pop(pid, None)
+            self.store.event("EXIT", p["sym"], pid=pid, reason=reason, px=px, pnl=round(gross - ch, 2))
+            self.version += 1
+
+    def _poll_live_stops(self):
+        for p in self.store.open_positions():
+            if p["mode"] == "live" and p["status"] == "OPEN" and p.get("sl_order"):
+                self.exec.submit(self._check_sl_fill, p["id"])
+
+    def _check_sl_fill(self, pid):
+        p = self.store.position(pid)
+        if not p or p["status"] != "OPEN" or not self.live:
+            return
+        try:
+            st = self.live.status(p["sl_order"])
+        except Exception:
+            return
+        if st.status == "COMPLETE":
+            with self.lock:
+                stock = self.stock(p["sym"])
+                self._close(pid, st.avg, self.ltp(stock.token) if stock else 0, "STOP" if p["instrument"] == "EQ" else "SAFETY_STOP")
 
     def kill(self) -> int:
-        """Flatten everything, force paper + manual, block entries for the rest of the day."""
         with self.lock:
+            self.store.set("killed_day", self.clock().date().isoformat())
+            self.store.set("auto", False)
             n = 0
             for p in self.store.open_positions():
                 if p["status"] == "OPEN":
-                    self.exit_position(p["id"], "KILL_SWITCH")
+                    self._exit(p["id"], "KILL")
                     n += 1
             self.store.set("exec_mode", "paper")
-            self.store.set("auto", False)
-            self.store.set("killed_day", today())
-            self.store.event("KILL_SWITCH", positions=n)
+            self.store.event("KILL", closed=n)
             self.version += 1
             return n
 
     def resume(self):
         self.store.set("killed_day", None)
-        self.store.event("RESUMED")
+        self.store.event("RESUME")
+        self.version += 1
 
-    # ---------- housekeeping (every second) ----------
-    def warmup(self, ticks) -> int:
-        """Rebuild today's bars from recorded ticks on (re)start. No signals, no orders, nothing re-recorded."""
-        with self.lock:
-            real, self.warming = self.clock, True
-            for st in self.insts.values():
-                for tf in st.builders:
-                    st.builders[tf].bars, st.builders[tf].cvd, st.builders[tf].session_day = [], 0, None
-            box = {"t": real()}
-            self.clock = lambda: box["t"]
-            n = 0
-            try:
-                for t in ticks:
-                    box["t"] = t.ts
-                    self.on_ticks([t])
-                    n += 1
-            finally:
-                self.clock, self.warming = real, False
-                self.version += 1
-            return n
-
-    def housekeeping(self):
-        now = self.clock()
-        with self.lock:
-            for st in self.insts.values():
-                for tf, b in st.builders.items():
-                    closed = b.roll(now)
-                    if closed:
-                        self._on_close(st, tf, closed)
-            if self.risk.square_off_due(now):
-                for p in self.store.open_positions():
-                    if p["status"] == "OPEN":
-                        self.exit_position(p["id"], "SQUARE_OFF")
-            if self.mode == "live" and not self.token_ok:
-                self.store.set("exec_mode", "paper")
-                self.store.event("MODE", mode="paper", why="Kite session lost")
-            # live: protective stop status, and backup exit if price is through the stop but the SL has not filled
-            if self.live and time.time() - self.last_live_poll > 2:
-                self.last_live_poll = time.time()
-                for p in self.store.open_positions():
-                    if p["mode"] == "live" and p["status"] == "OPEN":
-                        self.exec.submit(self._poll_live, p["id"])
-        if self.rec and now.second == 0:
-            self.rec.flush()
-
-    def _poll_live(self, pid):
-        try:
-            p = self.store.position(pid)
-            if not p or p["status"] != "OPEN" or not p["sl_order"]:
-                return
-            r = self.live.status(p["sl_order"])
-            with self.lock:
-                if r.status == "COMPLETE":
-                    self._book_exit(p, r.filled, r.avg, "STOP" if not p["t1_done"] else "BREAKEVEN", False)
-                    self.stop_breach.pop(pid, None)
-                    return
-                since = self.stop_breach.get(pid)
-                st = self.by_name[p["sym"]]
-            if since and time.time() - since > 3:
-                self._live_exit(st.inst, pid, p["open_units"], "STOP_BACKUP")
-        except Exception as e:
-            log.warning("poll live failed: %s", e)
+    def _restore_exits(self):
+        for p in self.store.open_positions():
+            if p["status"] == "OPEN":
+                ex = Exits(p["side"], p["entry_spot"], p["stop0"], self.cfg)
+                ex.stop, ex.best = p["stop"], p.get("best") or p["entry_spot"]
+                self.exits[p["id"]] = ex
 
     # ---------- views ----------
-    def snapshot(self, name: str, tf: int, n_bars: int = 0) -> dict:
-        with self.lock:
-            st = self.by_name.get(name)
-            if not st:
-                return {}
-            b = st.builders.get(tf)
-            t = st.last
-            ratio, mv = self.s.flow.imbalance_ratio, self.s.flow.imbalance_min_vol
-            out = {
-                "sym": name, "tf": tf, "version": self.version, "row": st.inst.row,
-                "ltp": t.ltp if t else None, "ts": t.ts.isoformat() if t else None,
-                "bids": [list(x) for x in t.bids] if t else [], "asks": [list(x) for x in t.asks] if t else [],
-                "tbq": t.total_buy_qty if t else 0, "tsq": t.total_sell_qty if t else 0, "oi": t.oi if t else 0,
-                "live": b.live.to_dict(ratio, mv) if b and b.live else None,
-            }
-            if n_bars and b:
-                out["bars"] = [x.to_dict(ratio, mv) for x in b.closed_bars()[-n_bars:]]
-            return out
+    def mark(self, p) -> float:
+        if p["status"] != "OPEN":
+            return 0.0
+        if p["instrument"] == "EQ":
+            ltp = self.ltp(p["token"])
+            return (1 if p["side"] == "LONG" else -1) * (ltp - p["entry_px"]) * p["qty"] if ltp else 0.0
+        bid, ask, ltp = self.book(p["token"])
+        px = bid or ltp
+        return (px - p["entry_px"]) * p["qty"] if px else 0.0
+
+    def unrealised(self) -> float:
+        return sum(self.mark(p) for p in self.store.open_positions())
 
     def status(self) -> dict:
-        open_ = self.store.open_positions()
-        day = self.store.positions(day=today())
-        realised = sum((p["pnl"] or 0) for p in day if p["status"] == "CLOSED") + sum((p["realised"] or 0) for p in open_)
-        return {
-            "mode": self.mode, "auto": self.auto, "killed": self.killed, "token_ok": self.token_ok,
-            "feed": self.feed_status, "version": self.version,
-            "pnl": {"realised": round(realised, 2), "unrealised": round(self._unrealised(), 2)},
-            "positions": [self._pos_view(p) for p in open_],
-            "signals": [s for s in self.store.signals(day=today(), n=30)],
-            "risk": asdict(self.s.risk),
-            "instruments": [st.inst.to_dict() for st in self.insts.values()],
-        }
+        with self.lock:
+            now = self.clock()
+            day = now.date().isoformat()
+            todays = self.store.positions(day)
+            open_pos = []
+            for p in self.store.open_positions():
+                st = self.stock(p["sym"])
+                spot = self.ltp(st.token) if st else 0
+                ex = self.exits.get(p["id"])
+                open_pos.append(p | {"mark": round(self.mark(p), 2), "spot": spot,
+                                     "r_now": round(ex.r_of(spot), 2) if ex and spot else None,
+                                     "stop": ex.stop if ex else p["stop"]})
+            realised = sum(p.get("pnl") or 0 for p in todays if p["status"] == "CLOSED")
+            return {
+                "now": now.isoformat(), "mode": self.mode, "auto": self.store.get("auto", False), "killed": self.killed,
+                "feed": self.feed_status, "simulated": self.s.feed == "sim", "token_ok": self.token_ok,
+                "warming": self.warming, "stocks": len(self.stocks), "instrument": self.cfg.instrument,
+                "tf": self.cfg.tf, "entry_window": [self.cfg.entry_start, self.cfg.entry_end],
+                "square_off": self.cfg.square_off,
+                "day": {"realised": round(realised, 2), "unrealised": round(self.unrealised(), 2),
+                        "trades": len([p for p in todays if p["qty"]]),
+                        "margin_used": round(sum(p.get("margin") or 0 for p in open_pos), 2), "capital": self.cfg.capital},
+                "open": open_pos,
+                "signals": self.store.signals(day, 80),
+                "closed_today": [p for p in todays if p["status"] == "CLOSED"][:50],
+                "version": self.version,
+            }
 
-    def _pos_view(self, p):
-        st = self.by_name.get(p["sym"])
-        ltp = st.last.ltp if st and st.last else None
-        sgn = 1 if p["side"] == "LONG" else -1
-        upnl = sgn * (ltp - p["entry"]) * (p["open_units"] or 0) if ltp and p["entry"] else 0
-        return p | {"ltp": ltp, "upnl": round(upnl, 2)}
+    def scanner(self) -> list[dict]:
+        with self.lock:
+            rows = []
+            for st in self.stocks.values():
+                su = self.setups.get(st.sym)
+                if su is None or not su.bars:
+                    continue
+                snap = su.snapshot()
+                ltp = self.ltp(st.token) or snap["ltp"]
+                snap["ltp"] = ltp
+                snap["chg_pct"] = round((ltp - snap["open"]) / snap["open"] * 100, 2)
+                if snap.get("poc"):
+                    snap["vs_poc_pct"] = round((ltp - snap["poc"]) / snap["poc"] * 100, 2)
+                snap.pop("fired", None)
+                snap["active"] = bool(snap["long"] or snap["short"])
+                rows.append(snap)
+            rows.sort(key=lambda r: (not r["active"], -max(r["early_drop_pct"], r["early_rise_pct"])))
+            return rows
+
+    def chart(self, sym: str) -> dict:
+        with self.lock:
+            su = self.setups.get(sym)
+            if su is None:
+                return {"sym": sym, "bars": []}
+            va = su.profile.value_area() if su.profile else None
+            st = self.stock(sym)
+            return {"sym": sym, "tf": self.cfg.tf, "bars": [b.to_dict() for b in su.bars],
+                    "forming": self.agg[sym].cur.to_dict() if sym in self.agg and self.agg[sym].cur else None,
+                    "ltp": self.ltp(st.token) if st else None,
+                    "profile": su.profile.rows() if su.profile else [], "poc": su.profile.poc() if su.profile else None,
+                    "va": va, "row": su.profile.row if su.profile else None,
+                    "signals": [s.to_dict() for s in su.signals], "status": su.status,
+                    "positions": [p for p in self.store.positions(self.clock().date().isoformat()) if p["sym"] == sym]}
