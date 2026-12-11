@@ -80,6 +80,7 @@ class Engine:
         self.token_ok = False
         self.last_tick: datetime | None = None
         self.open_syms: set[str] = set()
+        self.ema_seeds: dict = {}
         self._restore_exits()
         self._refresh_open()
 
@@ -117,6 +118,7 @@ class Engine:
         never traded."""
         self.agg = {}
         self.setups = {}
+        self.ema_seeds = {}
         for sym, mins in self.minutes_today.items():
             for m in mins:
                 self._feed_minute(sym, m, replay=True)
@@ -234,7 +236,8 @@ class Engine:
         st = self.stock(sym)
         su = self.setups.get(sym)
         if su is None:
-            su = self.setups[sym] = DaySetup(sym, self.cfg, st.tick_size if st else 0.05)
+            su = self.setups[sym] = DaySetup(sym, self.cfg, st.tick_size if st else 0.05,
+                                             self._ema_seed(sym, bar.t.date()))
             if bar.o < self.cfg.min_price:
                 su.done = {"LONG": True, "SHORT": True}
                 su.status = {"LONG": "below min price", "SHORT": "below min price"}
@@ -243,6 +246,10 @@ class Engine:
             for p in self.store.open_positions():
                 if p["sym"] == sym and p["id"] in self.exits and p["status"] == "OPEN":
                     ex = self.exits[p["id"]]
+                    hit = ex.close_hit(bar)
+                    if hit:
+                        self._exit(p["id"], hit[1], spot=bar.c)
+                        continue
                     before = ex.stop
                     ex.on_bar_close(bar)
                     if ex.stop != before:
@@ -261,6 +268,22 @@ class Engine:
             else:
                 sid = self.store.add_signal(day, s, "PENDING")
                 self.store.event("SIGNAL", sym, side=s.side, at=s.at, entry=s.entry, stop=s.stop, sid=sid)
+
+    def _ema_seed(self, sym: str, day) -> float | None:
+        """EMA carried over from previous days, from the cached history candles (no extra Kite calls)."""
+        key = (sym, day, self.cfg.tf, self.cfg.ema_len)
+        if key in self.ema_seeds:
+            return self.ema_seeds[key]
+        seed = None
+        if self.cfg.tf % self.s.history_tf == 0:
+            from .backtest import aggregate
+            rows = self.store.candles(sym, (day - timedelta(days=10)).isoformat(), day.isoformat())
+            a = 2 / (self.cfg.ema_len + 1)
+            for d in sorted(days := aggregate(rows, self.s.history_tf, self.cfg.tf)):
+                for b in days[d]:
+                    seed = b.c if seed is None else seed + a * (b.c - seed)
+        self.ema_seeds[key] = seed
+        return seed
 
     def _expire_pending(self, now):
         for s in self.store.signals(now.date().isoformat(), 50):
@@ -434,7 +457,9 @@ class Engine:
             try:
                 if p["instrument"] == "EQ":
                     sl_side = "SELL" if p["side"] == "LONG" else "BUY"
-                    sl = broker.stop_order(leg, sl_side, r.filled, p["stop"], f"PS{pid}")
+                    ex = self.exits.get(pid)
+                    trig = ex.safety_stop() if ex and ex.on_close else p["stop"]   # close-stops: app exits on close
+                    sl = broker.stop_order(leg, sl_side, r.filled, trig, f"PS{pid}")
                 else:
                     sl = broker.stop_order(leg, "SELL", r.filled, r.avg * (1 - self.cfg.opt_hard_stop_pct / 100), f"PS{pid}")
                 with self.lock:
@@ -448,6 +473,9 @@ class Engine:
             return
         leg = Leg(p["exchange"], p["tradingsymbol"], p["token"], (self.stock(p["sym"]) or Stock("", 0, 0.05, 1)).tick_size)
         side = "SELL" if p["side"] == "LONG" else "BUY"
+        ex = self.exits.get(p["id"])
+        if ex and ex.on_close:
+            new_stop = ex.safety_stop()
         self.exec.submit(self._safe, self.live.modify_stop, p["sl_order"], leg, side, new_stop)
 
     @staticmethod
@@ -657,7 +685,8 @@ class Engine:
                 return {"sym": sym, "bars": []}
             va = su.profile.value_area() if su.profile else None
             st = self.stock(sym)
-            return {"sym": sym, "tf": self.cfg.tf, "bars": [b.to_dict() for b in su.bars],
+            return {"sym": sym, "tf": self.cfg.tf, "bars": [b.to_dict() for b in su.bars], "ema": su.emas,
+                    "ema_len": self.cfg.ema_len,
                     "forming": self.agg[sym].cur.to_dict() if sym in self.agg and self.agg[sym].cur else None,
                     "ltp": self.ltp(st.token) if st else None,
                     "profile": su.profile.rows() if su.profile else [], "poc": su.profile.poc() if su.profile else None,

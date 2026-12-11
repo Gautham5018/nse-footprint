@@ -78,7 +78,7 @@ def test_exits_stop_target_breakeven_trail():
     ex.on_bar_close(Bar(D0, 100, 102.5, 100, 102, 1))      # 1.25R → stop to entry
     assert ex.stop == 100.0
     assert ex.hit(101, 99.5, 101)[1] == "TRAIL"
-    ex2 = Exits("SHORT", 100.0, 102.0, cfg(trail_mode="r", trail_r=1.0))
+    ex2 = Exits("SHORT", 100.0, 102.0, cfg(trail_mode="r", trail_r=1.0, short_stop_on_close=False))
     ex2.on_bar_close(Bar(D0, 100, 100, 96, 97, 1))
     assert ex2.stop == 98.0                                  # best 96 + 1R
     ex2.on_bar_close(Bar(D0, 97, 99, 97, 98.5, 1))
@@ -121,3 +121,26 @@ def test_universe_from_masters_keeps_fno_stocks_only():
     assert s.lot_size == 500 and s.strike_step() == 10 and s.expiries() == ["2026-12-29", "2027-01-26"]
     o = s.pick_option("SHORT", 103, date(2026, 12, 27), 3)
     assert o.kind == "PE" and o.strike == 100 and o.expiry == "2027-01-26"     # rolled: Dec expiry 2 days away
+
+
+def test_short_ema_gap_filter():
+    path = [(2000 - (o - 1000) * 2, 2000 - (l - 1000) * 2, 2000 - (h - 1000) * 2, 2000 - (c - 1000) * 2, v)
+            for o, h, l, c, v in dip_and_reclaim()]
+    def run(seed, gap):
+        su = DaySetup("Y", cfg(direction="short", short_ema_gap_pct=gap), ema_seed=seed)
+        return [s for b in bars(path) for s in su.on_bar(b)][0]
+    s = run(1900.0, 0.75)                      # EMA far below (carried over from a lower close yesterday)
+    assert s.accepted and s.details["ema_gap_pct"] >= 0.75
+    s = run(2100.0, 0.75)                      # EMA above the break candle → rejected
+    assert not s.accepted and s.reason.startswith("EMA gap")
+    assert run(2100.0, 0.0).accepted           # filter off
+
+
+def test_short_stop_triggers_on_close_only():
+    ex = Exits("SHORT", 100.0, 102.0, cfg())  # short_stop_on_close defaults to True
+    assert ex.hit(103, 99.5, 100) is None      # wick above the stop: no exit
+    assert ex.close_hit(Bar(D0, 100, 103, 99.5, 101.5, 1)) is None
+    assert ex.close_hit(Bar(D0, 101.5, 103, 101, 102.6, 1)) == (102.6, "STOP_CLOSE")
+    assert ex.safety_stop() == 104.0           # exchange SL 1R beyond for live equity
+    lng = Exits("LONG", 100.0, 98.0, cfg())
+    assert lng.hit(101, 97.5, 100) == (98.0, "STOP")   # longs unchanged: touch

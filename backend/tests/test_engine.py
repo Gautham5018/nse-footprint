@@ -93,3 +93,26 @@ def test_config_change_rebuilds_without_trading(tmp_path):
     assert not e.store.signals()
     e.update_config({"direction": "long"})
     assert e.setups["SIMA"].signals and not e.store.open_positions()      # replayed, shown, not traded
+
+
+def test_short_close_stop_ignores_wick_and_exits_on_close(tmp_path):
+    e, clock = make(tmp_path, direction="short", short_ema_gap_pct=0.0)
+    e.set_auto(True)
+    st = e.universe.stocks["SIMA"]
+    path = [(1000 - o, 1000 - l, 1000 - h, 1000 - c, v) for o, h, l, c, v in dip_and_reclaim(500.0)[:10]]
+    play(e, clock, st.token, path)
+    p = e.store.open_positions()[0]
+    assert p["side"] == "SHORT"
+    stop = p["stop"]
+    t = clock.t + timedelta(seconds=30)
+    clock.t = t
+    e.on_ticks([Tick(st.token, t, stop + 1, 10**9, stop + 0.95, stop + 1.05)])   # wick through the stop
+    assert e.store.position(p["id"])["status"] == "OPEN"
+    for k in range(1, 6):                                                         # candle closes above the stop
+        clock.t = t + timedelta(minutes=k)
+        e.on_ticks([Tick(st.token, clock.t, stop + 2, 10**9 + k, stop + 1.95, stop + 2.05)])
+        e.housekeeping()
+    clock.t += timedelta(minutes=2)
+    e.housekeeping()
+    q = e.store.position(p["id"])
+    assert q["status"] == "CLOSED" and q["exit_reason"] == "STOP_CLOSE"

@@ -10,6 +10,10 @@ Per stock, per day, on closed candles of the signal timeframe:
    The POC used is the profile as it stood before the break candle (what a trader saw when the candle formed).
 3. Filters: entry time window, optional strong-candle test, stop distance band.
 4. Stop: the day's extreme so far (low for longs, high for shorts), a fixed %, or a multiple of ATR(14).
+5. EMA filter (default shorts only): the break candle must close at least `short_ema_gap_pct` % ABOVE the EMA
+   (`ema_len` candles, carried over from previous days like a chart's EMA). Longs mirror it with `long_ema_gap_pct`.
+6. Stops can trigger on touch, or only when a candle CLOSES beyond them (default for shorts): the exit is then at
+   that candle's close, so a loss can exceed 1R.
 
 Exits (stop, target, break-even, trailing, square-off) are in `Exits`, also shared by live and backtest.
 """
@@ -153,8 +157,10 @@ def _in_window(t: datetime, a: str, b: str) -> int:
 class DaySetup:
     """State of one stock for one day. Feed closed signal-timeframe candles in order with on_bar()."""
 
-    def __init__(self, sym: str, cfg: StrategyConfig, tick: float = 0.05):
+    def __init__(self, sym: str, cfg: StrategyConfig, tick: float = 0.05, ema_seed: float | None = None):
         self.sym, self.cfg, self.tick = sym, cfg, tick
+        self.ema = ema_seed                       # EMA of signal candles, carried over from previous days
+        self.emas: list[float] = []
         self.bars: list[Bar] = []
         self.profile: Profile | None = None
         self.poc_before: float | None = None     # POC of the profile before the latest candle
@@ -183,7 +189,7 @@ class DaySetup:
         o, last = self.bars[0].o, self.bars[-1]
         lo, hi = self.early_extremes()
         poc = self.profile.poc() if self.profile else None
-        return {"sym": self.sym, "open": o, "ltp": last.c, "chg_pct": round((last.c - o) / o * 100, 2),
+        return {"sym": self.sym, "open": o, "ema": round(self.ema, 2) if self.ema else None, "ltp": last.c, "chg_pct": round((last.c - o) / o * 100, 2),
                 "early_drop_pct": round((o - self.bars[lo].l) / o * 100, 2),
                 "early_rise_pct": round((self.bars[hi].h - o) / o * 100, 2),
                 "poc": poc, "vs_poc_pct": round((last.c - poc) / poc * 100, 2) if poc else None,
@@ -196,6 +202,9 @@ class DaySetup:
         if self.profile is None:
             self.profile = Profile(row_size(bar.o, cfg.row_frac_pct, self.tick))
         self.poc_before = self.profile.poc()
+        a = 2 / (cfg.ema_len + 1)
+        self.ema = bar.c if self.ema is None else self.ema + a * (bar.c - self.ema)
+        self.emas.append(round(self.ema, 4))
         self.bars.append(bar)
         k = len(self.bars) - 1
         out: list[Signal] = []
@@ -267,6 +276,14 @@ class DaySetup:
             ok, reason = False, f"stop {stop_pct:.2f}% > {cfg.max_stop_pct}%"
         elif cfg.require_strong and not strong:
             ok, reason = False, "weak break candle"
+        ema = self.ema
+        gap = (entry - ema) / ema * 100 if ema else 0.0          # + = close above EMA
+        need = cfg.short_ema_gap_pct if side == "SHORT" else cfg.long_ema_gap_pct
+        if ok and need > 0:
+            have = gap if side == "SHORT" else -gap
+            if have < need:
+                ok, reason = False, f"EMA gap {have:.2f}% < {need}%"
+        sd.update(ema=round(ema, 2) if ema else None, ema_gap_pct=round(gap, 2))
         end = bar.end(cfg.tf)
         return Signal(self.sym, side, bar.t.isoformat(), end.isoformat(), round(entry, 2), stop, round(poc, 2),
                       round(move, 2), ext, self.bars[ext_i].t.isoformat(), round(stop_pct, 2), strong, ok,
@@ -284,6 +301,7 @@ class Exits:
         self.target = entry + self.sign * cfg.target_r * self.R if cfg.target_r > 0 else None
         self.best = entry
         self.recent: list[Bar] = []
+        self.on_close = cfg.short_stop_on_close if side == "SHORT" else cfg.long_stop_on_close
 
     def r_of(self, px: float) -> float:
         return self.sign * (px - self.entry) / self.R if self.R else 0.0
@@ -291,6 +309,14 @@ class Exits:
     def hit(self, high: float, low: float, open_: float | None = None) -> tuple[float, str] | None:
         """Price range traded since the last check → (exit price, reason) or None. Stop is assumed first when a
         candle touches both stop and target (conservative). A gap through the stop exits at the open."""
+        if self.on_close:                       # stop is checked only on candle closes (close_hit)
+            if self.target is None:
+                return None
+            if self.side == "LONG" and high >= self.target:
+                return (max(self.target, open_) if open_ is not None else self.target), "TARGET"
+            if self.side == "SHORT" and low <= self.target:
+                return (min(self.target, open_) if open_ is not None else self.target), "TARGET"
+            return None
         if self.side == "LONG":
             if low <= self.stop:
                 px = min(self.stop, open_) if open_ is not None else self.stop
@@ -306,6 +332,20 @@ class Exits:
                 px = min(self.target, open_) if open_ is not None else self.target
                 return px, "TARGET"
         return None
+
+    def close_hit(self, bar: Bar) -> tuple[float, str] | None:
+        """Close-triggered stop: exit at this candle's close if it closed beyond the stop."""
+        if not self.on_close:
+            return None
+        beyond = bar.c < self.stop if self.side == "LONG" else bar.c > self.stop
+        if not beyond:
+            return None
+        moved = (self.stop > self.stop0 + 1e-9) if self.side == "LONG" else (self.stop < self.stop0 - 1e-9)
+        return bar.c, "TRAIL_CLOSE" if moved else "STOP_CLOSE"
+
+    def safety_stop(self) -> float:
+        """Exchange-side SL level for a close-triggered stop: `close_stop_safety_r` R beyond it."""
+        return self.stop - self.sign * self.cfg.close_stop_safety_r * self.R
 
     def on_bar_close(self, bar: Bar):
         """Update best price, break-even and trailing stop after a closed candle (never loosens the stop)."""

@@ -59,6 +59,9 @@ SCHEMA = [
         ("strong_range_mult", "Strong: range ≥ × median of last 6", "float", None),
         ("strong_vol_mult", "Strong: or volume ≥ × median of last 6", "float", None),
         ("one_trade_per_stock", "One trade per stock per day", "bool", None),
+        ("ema_len", "EMA length (signal candles, carried over from previous days)", "int", None),
+        ("short_ema_gap_pct", "Short: break candle closes ≥ % above EMA (0 = off)", "float", None),
+        ("long_ema_gap_pct", "Long: break candle closes ≥ % below EMA (0 = off)", "float", None),
     ]),
     ("Stop & exits", [
         ("stop_mode", "Stop", "choice", list(CHOICES["stop_mode"])),
@@ -67,6 +70,9 @@ SCHEMA = [
         ("stop_buffer_pct", "Extra buffer beyond stop (%)", "float", None),
         ("min_stop_pct", "Skip if stop closer than (%)", "float", None),
         ("max_stop_pct", "Skip if stop wider than (%)", "float", None),
+        ("short_stop_on_close", "Short stop: exit only when a candle CLOSES beyond it", "bool", None),
+        ("long_stop_on_close", "Long stop: exit only when a candle CLOSES beyond it", "bool", None),
+        ("close_stop_safety_r", "Live: exchange safety SL beyond a close-stop (R)", "float", None),
         ("target_r", "Target (R, 0 = none)", "float", None),
         ("breakeven_r", "Move stop to entry at (R, 0 = off)", "float", None),
         ("trail_mode", "Trailing stop", "choice", list(CHOICES["trail_mode"])),
@@ -123,6 +129,9 @@ class StrategyConfig:
     strong_range_mult: float = env("STRONG_RANGE_MULT", 1.3)
     strong_vol_mult: float = env("STRONG_VOL_MULT", 1.3)
     one_trade_per_stock: bool = env("ONE_TRADE_PER_STOCK", True)
+    ema_len: int = env("EMA_LEN", 20)
+    short_ema_gap_pct: float = env("SHORT_EMA_GAP_PCT", 0.75)
+    long_ema_gap_pct: float = env("LONG_EMA_GAP_PCT", 0.0)
     # stop & exits
     stop_mode: str = env("STOP_MODE", "extreme")
     stop_pct: float = env("STOP_PCT", 1.0)
@@ -130,6 +139,9 @@ class StrategyConfig:
     stop_buffer_pct: float = env("STOP_BUFFER_PCT", 0.0)
     min_stop_pct: float = env("MIN_STOP_PCT", 0.5)
     max_stop_pct: float = env("MAX_STOP_PCT", 1.5)
+    short_stop_on_close: bool = env("SHORT_STOP_ON_CLOSE", True)
+    long_stop_on_close: bool = env("LONG_STOP_ON_CLOSE", False)
+    close_stop_safety_r: float = env("CLOSE_STOP_SAFETY_R", 1.0)
     target_r: float = env("TARGET_R", 0.0)
     breakeven_r: float = env("BREAKEVEN_R", 0.0)
     trail_mode: str = env("TRAIL_MODE", "none")
@@ -214,6 +226,10 @@ class StrategyConfig:
                 raise ValueError(f"{k} must be at least 1")
         if not (hm(self.entry_start) <= hm(self.entry_end) < hm(self.square_off)):
             raise ValueError("need entry_start ≤ entry_end < square_off")
+        if not (2 <= self.ema_len <= 200):
+            raise ValueError("ema_len must be 2–200")
+        if self.short_ema_gap_pct < 0 or self.long_ema_gap_pct < 0 or self.close_stop_safety_r <= 0:
+            raise ValueError("EMA gaps must be ≥ 0 and the safety R > 0")
         if not (0 < self.opt_hard_stop_pct <= 100):
             raise ValueError("opt_hard_stop_pct must be 1–100")
 

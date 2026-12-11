@@ -9,6 +9,8 @@ PE for shorts). Equity fills are candle prices ± slippage. Option prices are MO
 has no history for expired contracts. All P&L is net of charges (costs.py).
 
 Exit order inside a candle is unknown from OHLC: when a candle touches both stop and target, the stop is assumed.
+Close-triggered stops (default for shorts) exit at the close of the first candle that closes beyond the stop.
+The EMA is warmed up on the days before the start date.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ from .optpricing import bs, modelled_expiry, nearest_strike, realised_vol, years
 from .strategy import Bar, DaySetup, Exits, square_off_due
 
 log = logging.getLogger("backtest")
+WARMUP_DAYS = 7          # calendar days of candles loaded before the start date to seed the EMA
 
 
 def aggregate(rows: list[tuple], base_tf: int, tf: int) -> dict[str, list[Bar]]:
@@ -106,22 +109,34 @@ def _rv_before(daily: list[tuple], day: str) -> float | None:
 
 
 def simulate_stock(sym: str, days: dict[str, list[Bar]], cfg: StrategyConfig, charges: Charges, daily: list[tuple],
-                   lot: int | None, step: float | None, tick: float = 0.05, stop_flag=None) -> tuple[list[Trade], list[dict]]:
+                   lot: int | None, step: float | None, tick: float = 0.05, stop_flag=None,
+                   warmup_before: str | None = None) -> tuple[list[Trade], list[dict]]:
     """Pass 1 for one stock: every signal → its independent trade path. Returns (trades, rejected signals)."""
     trades, rejected = [], []
+    ema = None
+    a = 2 / (cfg.ema_len + 1)
     for day in sorted(days):
         if stop_flag is not None and stop_flag.is_set():
             break
         bars = days[day]
-        if not bars or bars[0].o < cfg.min_price:
+        if not bars:
             continue
-        setup = DaySetup(sym, cfg, tick)
+        if warmup_before and day < warmup_before:          # warm-up days: only advance the EMA
+            for b in bars:
+                ema = b.c if ema is None else ema + a * (b.c - ema)
+            continue
+        if bars[0].o < cfg.min_price:
+            for b in bars:
+                ema = b.c if ema is None else ema + a * (b.c - ema)
+            continue
+        setup = DaySetup(sym, cfg, tick, ema)
         for k, bar in enumerate(bars):
             for sig in setup.on_bar(bar):
                 if not sig.accepted:
                     rejected.append({"day": day, "sym": sym, "side": sig.side, "at": sig.at[11:16], "reason": sig.reason})
                     continue
                 trades.append(_play(sym, day, sig, bars, k, cfg, charges, daily, lot, step))
+        ema = setup.ema
     return trades, rejected
 
 
@@ -132,7 +147,7 @@ def _play(sym, day, sig, bars, k, cfg, ch, daily, lot, step) -> Trade:
     exit_px, reason, exit_dt = None, "", None
     mfe = mae = 0.0
     for b in bars[k + 1:]:
-        hit = ex.hit(b.h, b.l, b.o)
+        hit = ex.hit(b.h, b.l, b.o) or ex.close_hit(b)
         mfe = max(mfe, ex.r_of(b.h if sig.side == "LONG" else b.l))
         mae = min(mae, ex.r_of(b.l if sig.side == "LONG" else b.h))
         if hit:
@@ -359,7 +374,8 @@ def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end:
             break
         if progress:
             progress(i, len(syms), sym)
-        rows = store.candles(sym, start, end_x)
+        warm = (date.fromisoformat(start) - timedelta(days=WARMUP_DAYS)).isoformat()
+        rows = store.candles(sym, warm, end_x)
         if not rows:
             missing.append(sym)
             continue
@@ -368,7 +384,7 @@ def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end:
         step = st.strike_step() if st else None
         tick = st.tick_size if st else 0.05
         tr, rj = simulate_stock(sym, aggregate(rows, base_tf, cfg.tf), cfg, charges, store.daily_closes(sym), lot, step,
-                                tick, stop_flag)
+                                tick, stop_flag, warmup_before=start)
         trades += tr
         rejected += rj
     apply_portfolio(trades, cfg)

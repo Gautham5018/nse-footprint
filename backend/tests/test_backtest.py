@@ -80,3 +80,11 @@ def test_option_model_basics():
     assert last_tuesday(2026, 12).isoformat() == "2026-12-29"
     assert modelled_expiry(D0.date().replace(day=28), 3).isoformat() == "2027-01-26"
     assert 0.1 < realised_vol([100 * (1.01 if i % 2 else 1) for i in range(25)]) < 0.3
+
+
+def test_ema_warmup_uses_days_before_start():
+    st = Store(":memory:")
+    load(st, "SIMA", (-1, 0), o=500.0)
+    c = cfg(universe="custom", custom_symbols="SIMA")
+    res = backtest.run(st, sim_universe(), c, Charges(), "2026-12-02", "2026-12-02", 5)
+    assert {t["day"] for t in res["trades"]} == {"2026-12-02"}

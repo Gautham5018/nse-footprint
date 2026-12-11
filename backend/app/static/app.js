@@ -169,6 +169,7 @@ function drawChart() {
     (d.status ? ` · long: ${d.status.LONG || "—"} · short: ${d.status.SHORT || "—"}` : "");
   const pr = Math.min(170, W * 0.24), axis = 56, pw = W - pr - axis, top = 10, bot = H - 22;
   let lo = Math.min(...bars.map(b => b.l)), hi = Math.max(...bars.map(b => b.h));
+  (d.ema || []).forEach(v => { if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } });
   (d.positions || []).forEach(p => { lo = Math.min(lo, p.stop0 || lo); hi = Math.max(hi, p.stop0 || hi); });
   (d.signals || []).forEach(s => { lo = Math.min(lo, s.stop); hi = Math.max(hi, s.stop); });
   const pad = (hi - lo) * 0.06 || 1; lo -= pad; hi += pad;
@@ -193,6 +194,11 @@ function drawChart() {
     if (b.forming) g.strokeRect(x(i) - bwid / 2, Math.min(y(b.o), y(b.c)), bwid, bh); else g.fillRect(x(i) - bwid / 2, Math.min(y(b.o), y(b.c)), bwid, bh);
     g.globalAlpha = 1;
   });
+  // EMA line (carried over from previous days)
+  if (d.ema && d.ema.length) {
+    g.strokeStyle = "#5aa9ff"; g.lineWidth = 1.5; g.beginPath();
+    d.ema.forEach((v, i) => { if (v == null) return; const yy = y(v); i ? g.lineTo(x(i), yy) : g.moveTo(x(i), yy); }); g.stroke(); g.lineWidth = 1;
+  }
   // POC line
   if (d.poc) { g.strokeStyle = "#f0b429"; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(0, y(d.poc)); g.lineTo(pw + pr, y(d.poc)); g.stroke(); g.setLineDash([]);
     g.fillStyle = "#f0b429"; g.fillText("POC " + N(d.poc), 4, y(d.poc) - 4); }
@@ -218,7 +224,8 @@ function drawChart() {
     const r = cv.getBoundingClientRect(), i = Math.floor((e.clientX - r.left) / bw), tip = $("#chTip");
     if (i < 0 || i >= bars.length || e.clientX - r.left > pw) { tip.style.display = "none"; return; }
     const b = bars[i];
-    tip.innerHTML = `${b.t.slice(11, 16)}${b.forming ? " (forming)" : ""}<br>O ${N(b.o)} H ${N(b.h)}<br>L ${N(b.l)} C ${N(b.c)}<br>Vol ${Math.round(b.v).toLocaleString("en-IN")}`;
+    tip.innerHTML = `${b.t.slice(11, 16)}${b.forming ? " (forming)" : ""}<br>O ${N(b.o)} H ${N(b.h)}<br>L ${N(b.l)} C ${N(b.c)}<br>Vol ${Math.round(b.v).toLocaleString("en-IN")}` +
+      (d.ema && d.ema[i] != null ? `<br>EMA ${N(d.ema[i])} (close ${P((b.c - d.ema[i]) / d.ema[i] * 100)})` : "");
     tip.style.display = "block"; tip.style.left = Math.min(e.clientX - r.left + 12, W - 150) + "px"; tip.style.top = Math.max(0, e.clientY - r.top - 60) + "px";
   };
   cv.onmouseleave = () => $("#chTip").style.display = "none";

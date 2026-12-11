@@ -9,7 +9,8 @@ Per stock, per day, on closed candles of the signal timeframe (default 5 min):
 2. **Long:** in the first N candles (default 6 = 30 min) the stock falls 1.5–10% from the open. After that low, the first candle that **closes above the POC** (previous close below it) is the signal.
    **Short:** the mirror — an early rise, then the first close **below** the POC.
 3. Filters: entry window (default 09:20–11:00), stop distance band (default 0.5–1.5%), optional strong-candle test.
-4. Stop at the day's extreme so far (or fixed %, or ATR). Optional target, break-even, trailing; square-off 15:15.
+4. **Shorts:** the break candle must close at least 0.75% **above EMA-20** (5-minute EMA carried over from previous days; `short_ema_gap_pct`, 0 = off; longs have an optional mirror, off by default).
+5. Stop at the day's extreme so far (or fixed %, or ATR). **Short stops trigger only when a 5-minute candle closes above the stop** and exit at that close (wicks are ignored; a loss can exceed 1R). Live equity shorts also get an exchange SL 1R beyond as a safety net. Optional target, break-even, trailing; square-off 15:15.
 
 The same code (`strategy.py`, `risk.py`) runs live and in the backtester, with no look-ahead.
 
