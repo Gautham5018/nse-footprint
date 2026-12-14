@@ -14,6 +14,8 @@ The EMA is warmed up on the days before the start date.
 """
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import math
 import threading
@@ -23,10 +25,10 @@ from datetime import date, datetime, timedelta
 from statistics import mean, pstdev
 
 from . import costs
-from .config import IST, Charges, StrategyConfig
+from .config import IST, Charges, StrategyConfig, hm
 from .risk import eq_qty, opt_lots, ret5_before
 from .optpricing import bs, modelled_expiry, nearest_strike, realised_vol, years_to
-from .strategy import Bar, DaySetup, Exits, square_off_due
+from .strategy import Bar, DaySetup, Exits, Signal, atr, square_off_due
 
 log = logging.getLogger("backtest")
 WARMUP_DAYS = 7          # calendar days of candles loaded before the start date to seed the EMA
@@ -145,6 +147,121 @@ def simulate_stock(sym: str, days: dict[str, list[Bar]], cfg: StrategyConfig, ch
                 tr.ret5 = ret5_before(daily, day)
                 trades.append(tr)
         ema = setup.ema
+    return trades, rejected
+
+
+# ---------- external alerts (e.g. a Chartink alert CSV) ----------
+def parse_alerts(text: str) -> tuple[list[tuple[str, str, str]], int]:
+    """CSV with a date-time column and a symbol column → sorted unique (day, SYM, HH:MM), plus count of bad rows.
+    Accepts Chartink's "05-11-2026 1:00 pm" and ISO "2026-11-05 13:00" / "2026-11-05T13:00"."""
+    rows = list(csv.reader(io.StringIO(text.lstrip("\ufeff"))))
+    if not rows:
+        raise ValueError("empty alert file")
+    head = [h.strip().lower() for h in rows[0]]
+    def col(*names):
+        for n in names:
+            if n in head:
+                return head.index(n)
+        return None
+    di, si = col("date", "datetime", "time", "triggered_at"), col("symbol", "nsecode", "sym", "stock")
+    if di is None or si is None:
+        raise ValueError("alert file needs a Date column and a Symbol column")
+    out, bad = set(), 0
+    for r in rows[1:]:
+        if len(r) <= max(di, si) or not r[si].strip():
+            bad += 1
+            continue
+        raw = r[di].strip().replace("T", " ")
+        for fmt in ("%d-%m-%Y %I:%M %p", "%d-%m-%Y %H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %I:%M %p"):
+            try:
+                t = datetime.strptime(raw, fmt)
+                break
+            except ValueError:
+                t = None
+        if t is None:
+            bad += 1
+            continue
+        out.add((t.date().isoformat(), r[si].strip().upper(), t.strftime("%H:%M")))
+    if not out:
+        raise ValueError("no usable rows in the alert file")
+    return sorted(out), bad
+
+
+def alert_signal(sym, bars, e, ema, cfg: StrategyConfig, side: str, tick: float) -> Signal:
+    """Signal for an alert whose ENTRY candle is bars[e] (the candle stamped with the alert time). Uses only
+    bars[:e] (closed before entry) plus the entry candle's open — no look-ahead."""
+    k = e - 1
+    sig_bar, entry = bars[k], bars[e].o
+    o = bars[0].o
+    hi = max(b.h for b in bars[:e]); lo = min(b.l for b in bars[:e])
+    move = (hi / o - 1) * 100 if side == "SHORT" else (1 - lo / o) * 100
+    raw = hi if side == "SHORT" else lo
+    if cfg.stop_mode == "pct":
+        raw = entry * (1 + cfg.stop_pct / 100) if side == "SHORT" else entry * (1 - cfg.stop_pct / 100)
+    elif cfg.stop_mode == "atr":
+        a = atr(bars[:e]) * cfg.stop_atr_mult
+        raw = entry + a if side == "SHORT" else entry - a
+    buf = 1 + cfg.stop_buffer_pct / 100
+    stop = raw * buf if side == "SHORT" else raw / buf
+    if cfg.stop_floor_pct > 0:
+        f = cfg.stop_floor_pct / 100
+        stop = max(stop, entry * (1 + f)) if side == "SHORT" else min(stop, entry * (1 - f))
+    stop = round(round(stop / tick) * tick, 2)
+    stop_pct = abs(entry - stop) / entry * 100
+    gap = (sig_bar.c - ema) / ema * 100 if ema else 0.0
+    have = gap if side == "SHORT" else -gap
+    ok, reason = True, "alert"
+    if (side == "SHORT" and stop <= entry) or (side == "LONG" and stop >= entry):
+        ok, reason = False, "stop on the wrong side"
+    elif not (cfg.early_move_min_pct <= move < cfg.early_move_max_pct):
+        ok, reason = False, f"move {move:.2f}% outside {cfg.early_move_min_pct}–{cfg.early_move_max_pct}%"
+    elif stop_pct < cfg.min_stop_pct:
+        ok, reason = False, f"stop {stop_pct:.2f}% < {cfg.min_stop_pct}%"
+    elif stop_pct > cfg.max_stop_pct:
+        ok, reason = False, f"stop {stop_pct:.2f}% > {cfg.max_stop_pct}%"
+    else:
+        need = cfg.short_ema_gap_pct if side == "SHORT" else cfg.long_ema_gap_pct
+        if need > 0 and have < need:
+            ok, reason = False, f"EMA gap {have:.2f}% < {need}%"
+        elif side == "SHORT" and cfg.short_ema_gap_max_pct > 0 and have > cfg.short_ema_gap_max_pct:
+            ok, reason = False, f"EMA gap {have:.2f}% > {cfg.short_ema_gap_max_pct}%"
+    return Signal(sym, side, sig_bar.t.isoformat(), bars[e].t.isoformat(), round(entry, 2), stop, 0.0, round(move, 2),
+                  raw, "", round(stop_pct, 2), False, ok, reason, {"ema_gap_pct": round(gap, 2), "ema": round(ema, 2) if ema else None})
+
+
+def simulate_alerts(sym: str, days: dict[str, list[Bar]], alerts: dict[str, list[str]], cfg: StrategyConfig,
+                    charges: Charges, daily: list[tuple], lot, step, tick: float = 0.05, side: str = "SHORT",
+                    warmup_before: str | None = None) -> tuple[list[Trade], list[dict]]:
+    """Pass 1 for alert-driven backtests: trade the given alert times instead of the app's own signal."""
+    trades, rejected = [], []
+    ema = None
+    a = 2 / (cfg.ema_len + 1)
+    for day in sorted(days):
+        bars = days[day]
+        times = sorted(alerts.get(day, [])) if not (warmup_before and day < warmup_before) else []
+        emas = []
+        for b in bars:
+            ema = b.c if ema is None else ema + a * (b.c - ema)
+            emas.append(ema)
+        if cfg.one_trade_per_stock:
+            times = times[:1] if times else []
+        for hhmm in times:
+            rej = {"day": day, "sym": sym, "side": side, "at": hhmm}
+            e = next((i for i, b in enumerate(bars) if b.t.strftime("%H:%M") <= hhmm < b.end(cfg.tf).strftime("%H:%M")), None)
+            if e is None:
+                rejected.append(rej | {"reason": "no candle at alert time"}); continue
+            if e == 0:
+                rejected.append(rej | {"reason": "alert on the first candle"}); continue
+            if not (hm(cfg.entry_start) <= hm(hhmm) <= hm(cfg.entry_end)):
+                rejected.append(rej | {"reason": "after entry window" if hm(hhmm) > hm(cfg.entry_end) else "before entry window"}); continue
+            if bars[0].o < cfg.min_price:
+                rejected.append(rej | {"reason": "below min price"}); continue
+            sig = alert_signal(sym, bars, e, emas[e - 1], cfg, side, tick)
+            if not sig.accepted:
+                rejected.append(rej | {"reason": sig.reason}); continue
+            tr = _play(sym, day, sig, bars, e - 1, cfg, charges, daily, lot, step)
+            tr.ret5 = ret5_before(daily, day)
+            trades.append(tr)
     return trades, rejected
 
 
@@ -367,10 +484,15 @@ def summarise(trades: list[Trade], rejected: list[dict], cfg: StrategyConfig, me
 
 
 def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end: str, base_tf: int,
-        progress=None, stop_flag=None) -> dict:
+        progress=None, stop_flag=None, alerts: list[tuple] | None = None, alert_side: str = "SHORT") -> dict:
     if cfg.tf % base_tf:
         raise ValueError(f"signal timeframe {cfg.tf}m needs {cfg.tf}-minute history; cached data is {base_tf}-minute")
-    syms = cfg.symbols() if cfg.universe == "custom" and cfg.symbols() else None
+    by_sym: dict[str, dict[str, list[str]]] = {}
+    if alerts:
+        for d, sy, hhmm in alerts:
+            if start <= d <= end:
+                by_sym.setdefault(sy, {}).setdefault(d, []).append(hhmm)
+    syms = sorted(by_sym) if alerts else (cfg.symbols() if cfg.universe == "custom" and cfg.symbols() else None)
     if syms is None:
         have = [r[0] for r in store.x("SELECT DISTINCT sym FROM candles ORDER BY sym")]
         syms = sorted(set(have) & set(universe.stocks)) if universe else have
@@ -391,8 +513,12 @@ def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end:
         lot = st.lot_size if st else None
         step = st.strike_step() if st else None
         tick = st.tick_size if st else 0.05
-        tr, rj = simulate_stock(sym, aggregate(rows, base_tf, cfg.tf), cfg, charges, store.daily_closes(sym), lot, step,
-                                tick, stop_flag, warmup_before=start)
+        if alerts:
+            tr, rj = simulate_alerts(sym, aggregate(rows, base_tf, cfg.tf), by_sym[sym], cfg, charges,
+                                     store.daily_closes(sym), lot, step, tick, alert_side, warmup_before=start)
+        else:
+            tr, rj = simulate_stock(sym, aggregate(rows, base_tf, cfg.tf), cfg, charges, store.daily_closes(sym), lot,
+                                    step, tick, stop_flag, warmup_before=start)
         trades += tr
         rejected += rj
     apply_portfolio(trades, cfg)
@@ -401,6 +527,9 @@ def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end:
             "base_tf": base_tf, "lot_sizes_as_of": universe.as_of if universe else None,
             "trading_days": len(store.x("SELECT DISTINCT substr(t,1,10) FROM candles WHERE t>=? AND t<?", (start, end_x)).fetchall()),
             "signal_days": len(days)}
+    if alerts:
+        meta["alerts"] = {"rows": sum(len(v) for d in by_sym.values() for v in d.values()), "stocks": len(by_sym),
+                          "side": alert_side, "source": "uploaded alert file"}
     return summarise(trades, rejected, cfg, meta)
 
 
@@ -416,7 +545,8 @@ class BacktestJob:
     def status(self):
         return self.store.get("backtest_status", {"state": "IDLE"})
 
-    def start(self, cfg: StrategyConfig, start: str, end: str, name: str = "") -> tuple[bool, str]:
+    def start(self, cfg: StrategyConfig, start: str, end: str, name: str = "", alerts: list | None = None,
+              alert_side: str = "SHORT") -> tuple[bool, str]:
         if self.running():
             return False, "a backtest is already running"
         if not self.store.candle_coverage()["candles"]:
@@ -424,14 +554,14 @@ class BacktestJob:
         if cfg.tf % self.s.history_tf:
             return False, f"signal timeframe must be a multiple of the {self.s.history_tf}-minute history"
         self.stop_flag.clear()
-        self.thread = threading.Thread(target=self._run, args=(cfg, start, end, name), daemon=True, name="backtest")
+        self.thread = threading.Thread(target=self._run, args=(cfg, start, end, name, alerts, alert_side), daemon=True, name="backtest")
         self.thread.start()
         return True, "started"
 
     def cancel(self):
         self.stop_flag.set()
 
-    def _run(self, cfg, start, end, name):
+    def _run(self, cfg, start, end, name, alerts=None, alert_side="SHORT"):
         st = {"state": "RUNNING", "done": 0, "total": 0, "sym": "", "started": datetime.now(IST).isoformat()}
         self.store.set("backtest_status", st)
 
@@ -440,12 +570,14 @@ class BacktestJob:
             if i % 10 == 0:
                 self.store.set("backtest_status", st)
         try:
-            res = run(self.store, self.universe_fn(), cfg, self.s.charges, start, end, self.s.history_tf, prog, self.stop_flag)
+            res = run(self.store, self.universe_fn(), cfg, self.s.charges, start, end, self.s.history_tf, prog,
+                      self.stop_flag, alerts=alerts, alert_side=alert_side)
             if self.stop_flag.is_set():
                 self.store.set("backtest_status", {"state": "CANCELLED"})
                 return
             rid = self.store.add_run(name or f"{start} → {end}", cfg.to_dict(), res["summary"] | {
-                "eq_net": res["equity"]["net"], "opt_net": res["options"]["net"], "start": start, "end": end}, res)
+                "eq_net": res["equity"]["net"], "opt_net": res["options"]["net"], "start": start, "end": end,
+                "alerts": len(alerts) if alerts else 0}, res)
             self.store.set("backtest_status", {"state": "DONE", "run_id": rid, "finished": datetime.now(IST).isoformat()})
         except Exception as e:
             log.exception("backtest failed")

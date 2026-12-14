@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSoc
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
+from .backtest import parse_alerts
 from .config import CHOICES, IST, PRESETS, SCHEMA, StrategyConfig
 from .reports import group_stats, pnl_report
 from .store import today
@@ -67,10 +68,12 @@ class PresetReq(BaseModel):
 
 
 class BacktestReq(BaseModel):
-    start: str
-    end: str
+    start: str = ""             # blank with an alert file → the file's first/last day
+    end: str = ""
     name: str = ""
     config: dict = {}           # overrides on top of the live config
+    alerts_csv: str = ""        # optional: alert file (e.g. Chartink export) → backtest exactly these stocks/times
+    alert_side: str = "SHORT"   # SHORT for PE alerts, LONG for CE alerts
 
 
 def build_app(engine, settings, history=None, backtests=None, on_startup=None) -> FastAPI:
@@ -259,14 +262,35 @@ def build_app(engine, settings, history=None, backtests=None, on_startup=None) -
     @app.post("/api/backtest")
     def bt_start(body: BacktestReq, request: Request):
         guard(request)
+        alerts = None
         try:
-            d0, d1 = date.fromisoformat(body.start), date.fromisoformat(body.end)
+            if len(body.alerts_csv) > 5_000_000:
+                raise ValueError("alert file too large (5 MB max)")
+            if body.alert_side not in ("SHORT", "LONG"):
+                raise ValueError("alert_side must be SHORT or LONG")
+            start, end = body.start, body.end
+            if body.alerts_csv.strip():
+                alerts, _bad = parse_alerts(body.alerts_csv)
+                start = start or alerts[0][0]
+                end = end or alerts[-1][0]
+            d0, d1 = date.fromisoformat(start), date.fromisoformat(end)
             if d1 < d0:
                 raise ValueError("end is before start")
             cfg = engine.cfg.updated(body.config)
         except ValueError as e:
             raise HTTPException(400, str(e))
-        return ok_or_409(backtests.start(cfg, body.start, body.end, body.name.strip()[:80]))
+        return ok_or_409(backtests.start(cfg, start, end, body.name.strip()[:80], alerts, body.alert_side))
+
+    @app.post("/api/backtest/alerts/preview")
+    def bt_alerts_preview(body: BacktestReq, request: Request):
+        guard(request)
+        try:
+            alerts, bad = parse_alerts(body.alerts_csv)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        firsts = {(d, s) for d, s, _ in alerts}
+        return {"rows": len(alerts), "bad_rows": bad, "stocks": len({s for _, s, _ in alerts}),
+                "stock_days": len(firsts), "from": alerts[0][0], "to": alerts[-1][0]}
 
     @app.get("/api/backtest")
     def bt_status(request: Request):

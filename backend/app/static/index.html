@@ -111,6 +111,12 @@
       <div class="field" style="flex:1;min-width:180px"><label>Name (optional)</label><input id="bName" placeholder="e.g. shorts, 11:00 cutoff, puts"></div>
       <div class="field"><label>&nbsp;</label><div class="row"><button class="primary" id="bRun">Run backtest</button><button id="bCancel" style="display:none">Cancel</button><button id="bReset" title="Copy the live strategy settings into this form">Load live settings</button><button id="bPreset" title="Load the preset chosen on the Settings tab into this form">Load preset</button></div></div>
     </div>
+    <div class="row" style="margin-bottom:10px">
+      <div class="field"><label>Alert file (optional, CSV)</label><input type="file" id="bAlerts" accept=".csv,text/csv"></div>
+      <div class="field"><label>Alerts are</label><select id="bSide"><option value="SHORT">PE / short</option><option value="LONG">CE / long</option></select></div>
+      <div class="field"><label>&nbsp;</label><button id="bAlertsClear">Clear file</button></div>
+      <span class="mut" id="bAlertInfo">With a file, only its stocks and alert times are traded (entry at the open of the candle stamped with the alert time); dates may be left blank.</span>
+    </div>
     <div class="row"><div class="progress"><div id="bBar"></div></div><span class="mut" id="bStat"></span></div>
     <details style="margin-top:8px"><summary>Strategy, exits, sizing and risk settings for this run (changed fields are highlighted)</summary><div id="bForm" style="margin-top:8px"></div></details>
   </div>

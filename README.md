@@ -18,6 +18,8 @@ The same code (`strategy.py`, `risk.py`) runs live and in the backtester, with n
 - **Live** — scanner of every F&O stock with its early move, current POC and setup state; candle chart with the FRVP histogram, POC, value area, signals and stops; signals with Take / Skip; open positions with live P&L and Exit; Paper/Live switch, Auto-trade, kill switch.
 - **Trades & P&L** — daily/weekly/monthly net P&L, curve, stats by side × instrument × mode, trade list, signal log, events.
 - **Backtest** — downloads ~6 months of real 5-minute Kite candles for all F&O stocks (incremental, refreshed after each close). Every strategy, exit, sizing and risk setting can be changed per run. Results: KPIs, curve, equity-vs-options on the same trades, signal funnel, breakdowns (side, entry time, stop distance, early move, exit reason, weekday, month, candle strength, best/worst stocks), trade log with CSV export, saved runs, "use these settings live".
+  - **Alert-file backtest**: upload an alert CSV (Chartink export: `Date` like `05-11-2026 1:00 pm`, `Symbol`; ISO dates also work). Only those stocks and times are traded — entry at the open of the candle stamped with the alert time, using candles closed before it for filters and the stop — with all strategy, exit, sizing and risk settings applied. First alert per stock per day.
+  - **Preset "FRVP PE final"** (Settings tab, PAPER mode only): short, alerts ≤10:00, EMA-20 gap 0.75–1.5%, rally <2%, stop = max(day high, +0.3%) on touch, hold to 15:15, ₹500 risk, 3 slots, −₹2,500 day stop, weakest 5-day stock first when signals share a candle.
 - **Strategy settings** — the live rules (stored in the app database).
 
 ## Execution

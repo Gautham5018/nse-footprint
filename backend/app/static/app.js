@@ -354,10 +354,27 @@ $("#bPreset").onclick = async () => {
   const name = $("#cPreset").value || Object.keys(cfgMeta.presets || {})[0]; const p = (cfgMeta.presets || {})[name]; if (!p) return;
   bBase = {...cfgMeta.config, ...p.changes}; buildForm($("#bForm"), bBase, cfgMeta.config); toast("Loaded preset: " + p.label);
 };
+let alertsCsv = "";
+$("#bAlerts").onchange = async (ev) => {
+  const f = ev.target.files[0]; alertsCsv = "";
+  if (!f) { $("#bAlertInfo").textContent = ""; return; }
+  if (f.size > 5e6) { toast("Alert file too large (5 MB max)"); ev.target.value = ""; return; }
+  const text = await f.text();
+  try {
+    const p = await api("/api/backtest/alerts/preview", {method: "POST", body: {alerts_csv: text}});
+    alertsCsv = text;
+    $("#bAlertInfo").textContent = `${f.name}: ${p.rows} alerts, ${p.stocks} stocks, ${p.stock_days} stock-days, ${p.from} → ${p.to}` + (p.bad_rows ? ` (${p.bad_rows} rows unreadable)` : "");
+    if (!$("#bFrom").value) $("#bFrom").value = p.from;
+    if (!$("#bTo").value) $("#bTo").value = p.to;
+    if (!$("#bName").value) $("#bName").value = f.name.replace(/\.csv$/i, "");
+  } catch (e) { $("#bAlertInfo").textContent = "Could not read file: " + e.message; ev.target.value = ""; }
+};
+$("#bAlertsClear").onclick = () => { alertsCsv = ""; $("#bAlerts").value = ""; $("#bAlertInfo").textContent = ""; };
 $("#bRun").onclick = async () => {
   await ensureBtForm();
-  const body = {start: $("#bFrom").value, end: $("#bTo").value, name: $("#bName").value, config: readForm($("#bForm"))};
-  if (!body.start || !body.end) return toast("Pick a date range");
+  const body = {start: $("#bFrom").value, end: $("#bTo").value, name: $("#bName").value, config: readForm($("#bForm")),
+                alerts_csv: alertsCsv, alert_side: $("#bSide").value};
+  if (!alertsCsv && (!body.start || !body.end)) return toast("Pick a date range");
   try { await api("/api/backtest", {method: "POST", body}); pollBt(); } catch (e) { $("#bStat").textContent = "Not started: " + e.message; toast(e.message, 6000); }
 };
 $("#bCancel").onclick = async () => { await api("/api/backtest/cancel", {method: "POST"}); };
@@ -376,7 +393,7 @@ async function loadRuns() {
   const r = await api("/api/runs");
   $("#runs tbody").innerHTML = r.runs.length ? r.runs.map(x => { const s = x.summary;
     return `<tr class="click ${runData && runData.id === x.id ? "sel" : ""}" data-run="${x.id}">${td(x.id, "l")}${td(esc(x.name), "l")}${td(x.created.slice(0, 16).replace("T", " "), "l")}
-    ${td(x.config.instrument, "l")}${td(x.config.direction, "l")}${td(s.trades, "num")}${td(N(s.win_rate, 1), "num")}${td(N(s.avg_r), "num")}${td(s.profit_factor ?? "—", "num")}
+    ${td(x.config.instrument, "l")}${td(x.config.direction + (s.alerts ? ` · ${s.alerts} alerts` : ""), "l")}${td(s.trades, "num")}${td(N(s.win_rate, 1), "num")}${td(N(s.avg_r), "num")}${td(s.profit_factor ?? "—", "num")}
     ${td(INR(s.max_drawdown), "num dn")}${td(SINR(s.net), "num " + cls(s.net))}${td(SINR(s.eq_net), "num " + cls(s.eq_net))}${td(SINR(s.opt_net), "num " + cls(s.opt_net))}
     ${td(`<button class="small" data-del="${x.id}">Delete</button>`)}</tr>`; }).join("") : `<tr><td colspan="14" class="empty">No runs yet</td></tr>`;
 }
@@ -396,7 +413,7 @@ async function showRun(id) {
     ["Max drawdown", INR(s.max_drawdown), "dn"], ["Sharpe (daily)", s.sharpe ?? "—", ""], ["Avg win", INR(s.avg_win), "up"], ["Avg loss", INR(s.avg_loss), "dn"],
     ["Best day", SINR(s.best_day), "up"], ["Worst day", SINR(s.worst_day), "dn"], ["Win days", `${s.win_days}/${s.days}`, ""], ["Avg hold", N(s.avg_hold_min, 0) + " min", ""]]
     .map(([l, v, cc]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${cc}">${v}</div></div>`).join("");
-  $("#rNote").innerHTML = `${m.start} → ${m.end} · ${m.stocks} stocks · ${m.trading_days} trading days · ${m.base_tf}-minute Kite candles. Equity fills are candle prices ± slippage. ` +
+  $("#rNote").innerHTML = `${m.start} → ${m.end} · ${m.stocks} stocks · ${m.alerts ? `trades taken only from the uploaded alert file (${m.alerts.rows} alerts, ${m.alerts.side}) · ` : ""}${m.trading_days} trading days · ${m.base_tf}-minute Kite candles. Equity fills are candle prices ± slippage. ` +
     `<b>Option prices are MODELLED</b> (Black-Scholes, IV = realised vol × ${c.iv_mult}, floor ${c.iv_floor_pct}%; strike steps and lot sizes as listed on ${m.lot_sizes_as_of || "—"}); Kite has no history for expired contracts. ` +
     `When a candle touches both stop and target the stop is assumed. All figures net of charges.` + (m.missing && m.missing.length ? ` No data for: ${m.missing.join(", ")}.` : "");
   curveState = ["#rCurve", "#rTip", R.curve.map(r => r.day), [
