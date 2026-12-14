@@ -62,12 +62,15 @@ SCHEMA = [
         ("ema_len", "EMA length (signal candles, carried over from previous days)", "int", None),
         ("short_ema_gap_pct", "Short: break candle closes ≥ % above EMA (0 = off)", "float", None),
         ("long_ema_gap_pct", "Long: break candle closes ≥ % below EMA (0 = off)", "float", None),
+        ("short_ema_gap_max_pct", "Short: skip if break candle closes > % above EMA (0 = off)", "float", None),
+        ("rank_weak_first", "Same-candle signals: weakest 5-day stock first", "bool", None),
     ]),
     ("Stop & exits", [
         ("stop_mode", "Stop", "choice", list(CHOICES["stop_mode"])),
         ("stop_pct", "Stop % (pct mode)", "float", None),
         ("stop_atr_mult", "Stop × ATR(14) (atr mode)", "float", None),
         ("stop_buffer_pct", "Extra buffer beyond stop (%)", "float", None),
+        ("stop_floor_pct", "Initial stop at least this far from entry (%, 0 = off)", "float", None),
         ("min_stop_pct", "Skip if stop closer than (%)", "float", None),
         ("max_stop_pct", "Skip if stop wider than (%)", "float", None),
         ("short_stop_on_close", "Short stop: exit only when a candle CLOSES beyond it", "bool", None),
@@ -132,11 +135,14 @@ class StrategyConfig:
     ema_len: int = env("EMA_LEN", 20)
     short_ema_gap_pct: float = env("SHORT_EMA_GAP_PCT", 0.75)
     long_ema_gap_pct: float = env("LONG_EMA_GAP_PCT", 0.0)
+    short_ema_gap_max_pct: float = env("SHORT_EMA_GAP_MAX_PCT", 0.0)
+    rank_weak_first: bool = env("RANK_WEAK_FIRST", False)
     # stop & exits
     stop_mode: str = env("STOP_MODE", "extreme")
     stop_pct: float = env("STOP_PCT", 1.0)
     stop_atr_mult: float = env("STOP_ATR_MULT", 1.5)
     stop_buffer_pct: float = env("STOP_BUFFER_PCT", 0.0)
+    stop_floor_pct: float = env("STOP_FLOOR_PCT", 0.0)
     min_stop_pct: float = env("MIN_STOP_PCT", 0.5)
     max_stop_pct: float = env("MAX_STOP_PCT", 1.5)
     short_stop_on_close: bool = env("SHORT_STOP_ON_CLOSE", True)
@@ -230,11 +236,36 @@ class StrategyConfig:
             raise ValueError("ema_len must be 2–200")
         if self.short_ema_gap_pct < 0 or self.long_ema_gap_pct < 0 or self.close_stop_safety_r <= 0:
             raise ValueError("EMA gaps must be ≥ 0 and the safety R > 0")
+        if self.short_ema_gap_max_pct < 0 or (self.short_ema_gap_max_pct and self.short_ema_gap_max_pct <= self.short_ema_gap_pct):
+            raise ValueError("short EMA gap max must be 0 (off) or above the minimum gap")
+        if not (0 <= self.stop_floor_pct <= 5):
+            raise ValueError("stop_floor_pct must be 0–5")
         if not (0 < self.opt_hard_stop_pct <= 100):
             raise ValueError("opt_hard_stop_pct must be 1–100")
 
     def symbols(self) -> list[str]:
         return [s.strip().upper() for s in self.custom_symbols.split(",") if s.strip()]
+
+
+# Named settings bundles. Applying one only changes strategy settings: it never switches paper → live.
+PRESETS = {
+    "frvp_pe_final": {
+        "label": "FRVP PE final (short, equity MIS, ₹1L)",
+        "note": "Backtested on Chartink FRVP PE alerts 5 Nov–14 Dec 2026 (real candles): 94 trades, +₹26.7k net, "
+                "PF 1.71 with zero slippage; +₹12.6k at 0.05%/side slippage. Paper-trade before going live.",
+        "changes": {
+            "direction": "short", "tf": 5, "early_bars": 9, "early_move_min_pct": 0.0, "early_move_max_pct": 2.0,
+            "entry_start": "09:20", "entry_end": "10:00", "one_trade_per_stock": True, "require_strong": False,
+            "ema_len": 20, "short_ema_gap_pct": 0.75, "short_ema_gap_max_pct": 1.5, "rank_weak_first": True,
+            "stop_mode": "extreme", "stop_buffer_pct": 0.0, "stop_floor_pct": 0.3, "min_stop_pct": 0.0,
+            "max_stop_pct": 3.0, "short_stop_on_close": False, "target_r": 0.0, "breakeven_r": 0.0,
+            "trail_mode": "none", "square_off": "15:15",
+            "instrument": "EQ", "eq_sizing": "risk", "risk_per_trade": 500.0, "eq_leverage": 5.0,
+            "margin_per_trade": 100_000.0, "capital": 100_000.0, "max_open_positions": 3,
+            "max_trades_per_day": 10, "max_daily_loss": 2_500.0, "max_consecutive_losses": 10,
+        },
+    },
+}
 
 
 def hm(s: str) -> tuple[int, int]:

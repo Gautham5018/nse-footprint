@@ -24,7 +24,7 @@ from statistics import mean, pstdev
 
 from . import costs
 from .config import IST, Charges, StrategyConfig
-from .risk import eq_qty, opt_lots
+from .risk import eq_qty, opt_lots, ret5_before
 from .optpricing import bs, modelled_expiry, nearest_strike, realised_vol, years_to
 from .strategy import Bar, DaySetup, Exits, square_off_due
 
@@ -98,9 +98,15 @@ class Trade:
     skip: str = ""
     pnl: float = 0.0          # net P&L of the instrument chosen in the config
     margin: float = 0.0
+    ret5: float | None = None  # stock's 5-session return to the previous close (rank for rank_weak_first)
 
     def to_dict(self):
         return {k: (round(v, 2) if isinstance(v, float) else v) for k, v in self.__dict__.items()}
+
+
+def rank_key(t, cfg: StrategyConfig):
+    r = t.ret5 if cfg.rank_weak_first and t.ret5 is not None else float("inf")
+    return (t.day, t.entry_t, r if cfg.rank_weak_first else 0.0, t.sym)
 
 
 def _rv_before(daily: list[tuple], day: str) -> float | None:
@@ -135,7 +141,9 @@ def simulate_stock(sym: str, days: dict[str, list[Bar]], cfg: StrategyConfig, ch
                 if not sig.accepted:
                     rejected.append({"day": day, "sym": sym, "side": sig.side, "at": sig.at[11:16], "reason": sig.reason})
                     continue
-                trades.append(_play(sym, day, sig, bars, k, cfg, charges, daily, lot, step))
+                tr = _play(sym, day, sig, bars, k, cfg, charges, daily, lot, step)
+                tr.ret5 = ret5_before(daily, day)
+                trades.append(tr)
         ema = setup.ema
     return trades, rejected
 
@@ -212,7 +220,7 @@ def apply_portfolio(trades: list[Trade], cfg: StrategyConfig) -> None:
     for t in trades:
         t.pnl = t.opt_net if use_opt else t.eq_net
         t.margin = t.opt_cost if use_opt else t.eq_margin
-    order = sorted(trades, key=lambda t: (t.day, t.entry_t, t.sym))
+    order = sorted(trades, key=lambda t: rank_key(t, cfg))
     open_: list[Trade] = []
     day_state: dict[str, dict] = {}
     for t in order:

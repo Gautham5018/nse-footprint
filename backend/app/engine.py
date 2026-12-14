@@ -16,11 +16,12 @@ from .candles import CandleBuilder, bucket_start
 from .config import IST, Settings, StrategyConfig
 from .instruments import Stock, Universe
 from .optpricing import bs, implied_vol, years_to
-from .risk import check, eq_qty, in_entry_window, opt_lots, square_off_due
+from .risk import check, eq_qty, in_entry_window, opt_lots, ret5_before, square_off_due
 from .store import Store
 from .strategy import Bar, DaySetup, Exits
 
 log = logging.getLogger("engine")
+RANK_WAIT_S = 6   # seconds after a candle ends to collect same-candle signals before ranking (rank_weak_first)
 
 
 class TFAggregator:
@@ -81,6 +82,7 @@ class Engine:
         self.last_tick: datetime | None = None
         self.open_syms: set[str] = set()
         self.ema_seeds: dict = {}
+        self.auto_q: list[tuple] = []                   # (due, ret5, sid) auto signals waiting for same-candle peers
         self._restore_exits()
         self._refresh_open()
 
@@ -215,6 +217,7 @@ class Engine:
                 for p in self.store.open_positions():
                     if p["status"] == "OPEN" and p["day"] == now.date().isoformat():
                         self._exit(p["id"], "SQUARE_OFF")
+            self._drain_auto(now)
             self._expire_pending(now)
             self._refresh_open()
             if self.mode == "live" and self.live:
@@ -264,10 +267,25 @@ class Engine:
                 continue
             if self.store.get("auto", False) and not self.warming:
                 sid = self.store.add_signal(day, s, "AUTO")
-                self._enter(sid)
+                if self.cfg.rank_weak_first:
+                    # wait for the other stocks' candles that end at the same time, then enter weakest first
+                    self.auto_q.append((bar.end(self.cfg.tf) + timedelta(seconds=RANK_WAIT_S), self._ret5(sym, day), sid))
+                else:
+                    self._enter(sid)
             else:
                 sid = self.store.add_signal(day, s, "PENDING")
                 self.store.event("SIGNAL", sym, side=s.side, at=s.at, entry=s.entry, stop=s.stop, sid=sid)
+
+    def _ret5(self, sym: str, day: str) -> float | None:
+        return ret5_before(self.store.daily_closes(sym), day)
+
+    def _drain_auto(self, now):
+        due = [q for q in self.auto_q if q[0] <= now]
+        if not due:
+            return
+        self.auto_q = [q for q in self.auto_q if q[0] > now]
+        for _, _, sid in sorted(due, key=lambda q: (q[1] is None, q[1] if q[1] is not None else 0.0)):
+            self._enter(sid)
 
     def _ema_seed(self, sym: str, day) -> float | None:
         """EMA carried over from previous days, from the cached history candles (no extra Kite calls)."""

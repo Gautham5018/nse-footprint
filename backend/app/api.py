@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSoc
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from .config import CHOICES, IST, SCHEMA, StrategyConfig
+from .config import CHOICES, IST, PRESETS, SCHEMA, StrategyConfig
 from .reports import group_stats, pnl_report
 from .store import today
 
@@ -60,6 +60,10 @@ class AutoReq(BaseModel):
 
 class ConfigReq(BaseModel):
     changes: dict
+
+
+class PresetReq(BaseModel):
+    name: str
 
 
 class BacktestReq(BaseModel):
@@ -194,7 +198,20 @@ def build_app(engine, settings, history=None, backtests=None, on_startup=None) -
     def get_config(request: Request):
         guard(request)
         return {"config": engine.cfg.to_dict(), "defaults": StrategyConfig().to_dict(), "schema": SCHEMA,
-                "choices": {k: list(v) for k, v in CHOICES.items()}}
+                "choices": {k: list(v) for k, v in CHOICES.items()},
+                "presets": {k: {"label": v["label"], "note": v["note"], "changes": v["changes"]} for k, v in PRESETS.items()}}
+
+    @app.post("/api/config/preset")
+    def apply_preset(body: PresetReq, request: Request):
+        guard(request)
+        if body.name not in PRESETS:
+            raise HTTPException(404, "unknown preset")
+        if engine.mode != "paper":
+            raise HTTPException(409, "switch to PAPER before applying a preset")
+        try:
+            return {"ok": True, "config": engine.update_config(PRESETS[body.name]["changes"]).to_dict()}
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.put("/api/config")
     def put_config(body: ConfigReq, request: Request):

@@ -264,6 +264,9 @@ class DaySetup:
             raw = entry - a if side == "LONG" else entry + a
         buf = 1 + cfg.stop_buffer_pct / 100
         stop = raw / buf if side == "LONG" else raw * buf
+        if cfg.stop_floor_pct > 0:                     # initial stop placement only; never moved away later
+            f = cfg.stop_floor_pct / 100
+            stop = min(stop, entry * (1 - f)) if side == "LONG" else max(stop, entry * (1 + f))
         stop = round(round(stop / self.tick) * self.tick, 2)
         stop_pct = abs(entry - stop) / entry * 100
         strong, sd = candle_strength(self.bars, k, side, cfg)
@@ -283,6 +286,8 @@ class DaySetup:
             have = gap if side == "SHORT" else -gap
             if have < need:
                 ok, reason = False, f"EMA gap {have:.2f}% < {need}%"
+        if ok and side == "SHORT" and cfg.short_ema_gap_max_pct > 0 and gap > cfg.short_ema_gap_max_pct:
+            ok, reason = False, f"EMA gap {gap:.2f}% > {cfg.short_ema_gap_max_pct}%"
         sd.update(ema=round(ema, 2) if ema else None, ema_gap_pct=round(gap, 2))
         end = bar.end(cfg.tf)
         return Signal(self.sym, side, bar.t.isoformat(), end.isoformat(), round(entry, 2), stop, round(poc, 2),

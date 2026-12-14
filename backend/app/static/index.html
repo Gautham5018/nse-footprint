@@ -109,7 +109,7 @@
       <div class="field"><label>From</label><input type="date" id="bFrom"></div>
       <div class="field"><label>To</label><input type="date" id="bTo"></div>
       <div class="field" style="flex:1;min-width:180px"><label>Name (optional)</label><input id="bName" placeholder="e.g. shorts, 11:00 cutoff, puts"></div>
-      <div class="field"><label>&nbsp;</label><div class="row"><button class="primary" id="bRun">Run backtest</button><button id="bCancel" style="display:none">Cancel</button><button id="bReset" title="Copy the live strategy settings into this form">Load live settings</button></div></div>
+      <div class="field"><label>&nbsp;</label><div class="row"><button class="primary" id="bRun">Run backtest</button><button id="bCancel" style="display:none">Cancel</button><button id="bReset" title="Copy the live strategy settings into this form">Load live settings</button><button id="bPreset" title="Load the preset chosen on the Settings tab into this form">Load preset</button></div></div>
     </div>
     <div class="row"><div class="progress"><div id="bBar"></div></div><span class="mut" id="bStat"></span></div>
     <details style="margin-top:8px"><summary>Strategy, exits, sizing and risk settings for this run (changed fields are highlighted)</summary><div id="bForm" style="margin-top:8px"></div></details>
@@ -149,7 +149,7 @@
 <!-- SETTINGS -->
 <section class="tab" id="t-cfg">
   <div class="card">
-    <h3>Live strategy settings<span class="spacer"></span><button id="cDefaults">Reset to defaults</button><button class="primary" id="cSave">Save</button></h3>
+    <h3>Live strategy settings<span class="spacer"></span><select id="cPreset" title="Settings bundles"></select><button id="cPresetApply" title="Apply this preset to the live settings (PAPER mode only)">Apply preset</button><button id="cDefaults">Reset to defaults</button><button class="primary" id="cSave">Save</button></h3>
     <p class="note">These rules drive the live scanner and trading. Saving rebuilds today's setups from today's candles; signals found by that replay are shown but never traded. The backtest form starts from these values.</p>
     <div id="cForm"></div>
   </div>

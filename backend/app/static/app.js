@@ -301,7 +301,16 @@ function buildForm(el, values, base) {
 function readVal(i) { return i.type === "checkbox" ? i.checked : i.value; }
 function readForm(el) { const o = {}; $$("[data-k]", el).forEach(i => o[i.dataset.k] = readVal(i)); return o; }
 
-async function loadCfg() { await getCfgMeta(); buildForm($("#cForm"), cfgMeta.config, cfgMeta.config); }
+async function loadCfg() { await getCfgMeta(); buildForm($("#cForm"), cfgMeta.config, cfgMeta.config); fillPresets(); }
+function fillPresets() {
+  const sel = $("#cPreset"), p = cfgMeta.presets || {};
+  sel.replaceChildren(...Object.entries(p).map(([k, v]) => { const o = document.createElement("option"); o.value = k; o.textContent = v.label; o.title = v.note; return o; }));
+}
+$("#cPresetApply").onclick = async () => {
+  const name = $("#cPreset").value; if (!name) return;
+  if (!confirm(`Apply "${cfgMeta.presets[name].label}" to the live settings?\n\n${cfgMeta.presets[name].note}`)) return;
+  try { const r = await api("/api/config/preset", {method: "POST", body: {name}}); cfgMeta.config = r.config; buildForm($("#cForm"), r.config, r.config); toast("Preset applied — paper mode"); } catch (e) { toast(e.message, 6000); }
+};
 $("#cSave").onclick = async () => {
   try { const r = await api("/api/config", {method: "PUT", body: {changes: readForm($("#cForm"))}}); toast("Saved — live setups rebuilt"); cfgMeta.config = r.config; buildForm($("#cForm"), r.config, r.config); }
   catch (e) { toast(e.message, 6000); }
@@ -340,6 +349,11 @@ async function ensureBtForm(reset = false) {
   if (!bBase || reset) { bBase = {...cfgMeta.config}; buildForm($("#bForm"), bBase, cfgMeta.config); }
 }
 $("#bReset").onclick = async () => { await getCfgMeta(); await ensureBtForm(true); toast("Loaded live settings"); };
+$("#bPreset").onclick = async () => {
+  if (!cfgMeta) await getCfgMeta();
+  const name = $("#cPreset").value || Object.keys(cfgMeta.presets || {})[0]; const p = (cfgMeta.presets || {})[name]; if (!p) return;
+  bBase = {...cfgMeta.config, ...p.changes}; buildForm($("#bForm"), bBase, cfgMeta.config); toast("Loaded preset: " + p.label);
+};
 $("#bRun").onclick = async () => {
   await ensureBtForm();
   const body = {start: $("#bFrom").value, end: $("#bTo").value, name: $("#bName").value, config: readForm($("#bForm"))};

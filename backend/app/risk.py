@@ -29,6 +29,13 @@ def opt_lots(cfg: StrategyConfig, premium: float, lot: int, delta: float, equity
     return max(math.floor(cfg.margin_per_trade / (premium * lot)), 0)
 
 
+def ret5_before(daily: list[tuple], day: str) -> float | None:
+    """5-session return up to the last close BEFORE `day` (no look-ahead). Ranking stocks by this on one day is the
+    same as ranking by return relative to NIFTY, since NIFTY's return is common to all of them."""
+    closes = [c for d, c in daily if d < day][-6:]
+    return closes[-1] / closes[0] - 1 if len(closes) == 6 and closes[0] else None
+
+
 @dataclass
 class Decision:
     ok: bool
