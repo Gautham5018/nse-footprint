@@ -16,7 +16,7 @@ from .candles import CandleBuilder, bucket_start
 from .config import IST, Settings, StrategyConfig
 from .instruments import Stock, Universe
 from .optpricing import bs, implied_vol, years_to
-from .risk import check, eq_qty, in_entry_window, opt_lots, ret5_before, square_off_due
+from .risk import check, eq_qty, in_entry_window, opt_lots, opt_trail_floor, ret5_before, square_off_due
 from .store import Store
 from .strategy import Bar, DaySetup, Exits
 
@@ -432,6 +432,26 @@ class Engine:
             return q
         return (0.0, 0.0, 0.0)
 
+    def _option_stale(self, opt, now) -> str:
+        """'' when the contract traded within opt_max_stale_min minutes, else the reason. Uses Kite's last trade
+        time; the simulated feed has none, so the check is skipped there."""
+        lim = self.cfg.opt_max_stale_min
+        if lim <= 0 or self.kite is None or self.s.feed == "sim":
+            return ""
+        try:
+            k = f"NFO:{opt.tradingsymbol}"
+            ltt = self.kite.quote([k])[k].get("last_trade_time")
+        except Exception as e:
+            return f"illiquid option: no quote ({e})"
+        if not ltt:
+            return "illiquid option: no trade today"
+        if isinstance(ltt, str):
+            ltt = datetime.fromisoformat(ltt)
+        if ltt.tzinfo is None:
+            ltt = ltt.replace(tzinfo=now.tzinfo)
+        age = (now - ltt).total_seconds() / 60
+        return f"illiquid option: last trade {age:.0f} min ago" if age > lim else ""
+
     def _enter(self, sid: int) -> tuple[bool, str]:
         s = self.store.signal(sid)
         now = self.clock()
@@ -469,6 +489,10 @@ class Engine:
             if not prem:
                 self.store.set_signal_status(sid, "REJECTED: no option quote")
                 return False, "no option quote"
+            stale = self._option_stale(opt, now)
+            if stale:
+                self.store.set_signal_status(sid, f"REJECTED: {stale}")
+                return False, stale
             T = years_to(date.fromisoformat(opt.expiry), now)
             iv = implied_vol(prem, spot, opt.strike, T, opt.kind) or 0.3
             delta = bs(spot, opt.strike, T, iv, opt.kind)[1]
@@ -589,13 +613,23 @@ class Engine:
                 self._exit(p["id"], hit[1], spot=ltp)
 
     def _check_option_safety(self, token):
-        """Paper option trades: the premium safety stop that live trades get as an exchange SL order."""
+        """Option premium exits on each option tick: the safety stop for paper trades (live trades have it as an
+        exchange SL order) and, for every mode, the premium trail (opt_trail_act_pct / opt_trail_keep_pct)."""
         bid, ask, ltp = self.quotes[token]
         px = bid or ltp
         for p in self.store.open_positions():
-            if p["token"] == token and p["status"] == "OPEN" and p["instrument"] == "OPT" and p["mode"] == "paper":
-                if px and px <= p["entry_px"] * (1 - self.cfg.opt_hard_stop_pct / 100):
-                    self._exit(p["id"], "SAFETY_STOP")
+            if p["token"] != token or p["status"] != "OPEN" or p["instrument"] != "OPT":
+                continue
+            if p["mode"] == "paper" and px and px <= p["entry_px"] * (1 - self.cfg.opt_hard_stop_pct / 100):
+                self._exit(p["id"], "SAFETY_STOP")
+                continue
+            if ltp and ltp > (p.get("opt_peak") or p["entry_px"]):
+                self.store.update_position(p["id"], opt_peak=ltp)
+                p["opt_peak"] = ltp
+            floor = opt_trail_floor(self.cfg, p["entry_px"], p.get("opt_peak") or p["entry_px"])
+            if floor is not None and px and px <= floor:
+                self.store.event("OPT_TRAIL", p["sym"], pid=p["id"], peak=p.get("opt_peak"), floor=round(floor, 2), px=px)
+                self._exit(p["id"], "OPT_TRAIL")
 
     def exit_position(self, pid: int) -> tuple[bool, str]:
         with self.lock:

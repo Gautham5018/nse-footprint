@@ -652,7 +652,9 @@ async function showRun(id) {
     kpi("MC chance of loss", isNum(mc.prob_loss_pct) ? mc.prob_loss_pct + "%" : "—", mc.prob_loss_pct > 10 ? "dn" : "", "resampled trades") +
     kpi("Win days", `${s.win_days}/${s.days}`) + kpi("Best / worst day", `${SINR(s.best_day)} / ${SINR(s.worst_day)}`);
   $("#rNote").innerHTML = `${esc(m.start)} → ${esc(m.end)} · ${m.stocks} stocks · ${m.alerts ? `trades only from the uploaded alert file (${m.alerts.rows} alerts, ${esc(m.alerts.side)}) · ` : ""}${m.trading_days} trading days · ${m.base_tf}-minute Kite candles. Equity fills are candle prices ± ${N(c.eq_slippage_pct)}% slippage. ` +
-    `<b>Option prices are MODELLED</b> (Black-Scholes, IV = realised vol × ${c.iv_mult}, floor ${c.iv_floor_pct}%); Kite has no history for expired contracts. All figures net of charges.` +
+    (m.opt_pricing === "kite" ? `<b>Option prices are REAL Kite 1-minute candles</b> (${m.opt_real ? `${m.opt_real.priced} priced · ${m.opt_real.expired_contract} expired contracts (no Kite history) · ${m.opt_real.illiquid} illiquid · ${m.opt_real.no_contract + m.opt_real.fetch_error} unavailable` : ""}) with ${N(c.opt_slippage_pct)}% slippage per side` +
+      (c.opt_trail_act_pct > 0 ? `; premium trail from +${c.opt_trail_act_pct}% keeping ${c.opt_trail_keep_pct}% of the peak gain` : "") + `. ` :
+      `<b>Option prices are MODELLED</b> (Black-Scholes, IV = realised vol × ${c.iv_mult}, floor ${c.iv_floor_pct}%); Kite has no history for expired contracts. `) + `All figures net of charges.` +
     (m.missing && m.missing.length ? ` No data for: ${esc(m.missing.join(", "))}.` : "");
   const sel = $("#rBdSel"), bds = {by_side: "Side", by_time: "Entry time", by_stop: "Stop distance", by_move: "Early move", by_exit: "Exit reason", by_weekday: "Weekday", by_month: "Month", by_strong: "Break candle", top_symbols: "Best stocks", bottom_symbols: "Worst stocks"};
   if (!sel.options.length) sel.innerHTML = Object.entries(bds).map(([k, l]) => `<option value="${k}">${l}</option>`).join("");
@@ -663,14 +665,14 @@ function renderOverview() {
   const R = runData.result, c = runData.config;
   lineChart($("#rCurve"), R.curve.map(r => r.day), [
     {name: "Equity MIS", color: "#8b98a7", values: R.curve.map(r => r.eq_cum), width: 1.5},
-    {name: "ATM options (MODELLED)", color: "#c38bff", values: R.curve.map(r => r.opt_cum), width: 1.5},
+    {name: R.meta.opt_pricing === "kite" ? "ATM options (REAL Kite)" : "ATM options (MODELLED)", color: "#c38bff", values: R.curve.map(r => r.opt_cum), width: 1.5},
     {name: "Chosen", color: "#4c9aff", values: R.curve.map(r => r.cum), width: 2.5}], {empty: "No trades"});
   const e = R.equity, o = R.options;
   const rows = [["Trades", e.trades, o.trades], ["Net P&L", SINR(e.net), SINR(o.net)], ["Win rate", P0(e.win_rate), P0(o.win_rate)],
     ["Avg trade", SINR(e.avg), SINR(o.avg)], ["Avg win", INR(e.avg_win), INR(o.avg_win)], ["Avg loss", INR(e.avg_loss), INR(o.avg_loss)],
     ["Profit factor", e.profit_factor ?? "—", o.profit_factor ?? "—"], ["Max drawdown", INR(e.max_drawdown), INR(o.max_drawdown)],
     ["Charges", INR(e.charges), INR(o.charges)], ["Capital per trade", "margin " + INR(c.margin_per_trade), "premium " + INR(o.avg_premium)]];
-  $("#rCmpT").innerHTML = `<thead><tr><th></th><th class="n">Equity MIS</th><th class="n">ATM options*</th></tr></thead><tbody>` + rows.map(r => `<tr><td>${r[0]}</td><td class="n">${r[1]}</td><td class="n">${r[2]}</td></tr>`).join("") + "</tbody>";
+  $("#rCmpT").innerHTML = `<thead><tr><th></th><th class="n">Equity MIS</th><th class="n">ATM options ${R.meta.opt_pricing === "kite" ? "(REAL)" : "(MODELLED)"}</th></tr></thead><tbody>` + rows.map(r => `<tr><td>${r[0]}</td><td class="n">${r[1]}</td><td class="n">${r[2]}</td></tr>`).join("") + "</tbody>";
   const f = R.signals;
   $("#rFunT").innerHTML = "<tbody>" + [["Signals found", f.total], ["Passed strategy filters", f.passed_filters], ["Taken after risk limits", f.taken]].map(r => `<tr><td>${r[0]}</td><td class="n">${r[1]}</td></tr>`).join("") +
     Object.entries(f.rejected_by_filters).map(([k, v]) => `<tr><td class="muted">filtered: ${esc(k)}</td><td class="n">${v}</td></tr>`).join("") +

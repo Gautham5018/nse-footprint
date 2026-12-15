@@ -520,7 +520,8 @@ def summarise(trades: list[Trade], rejected: list[dict], cfg: StrategyConfig, me
 
 
 def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end: str, base_tf: int,
-        progress=None, stop_flag=None, alerts: list[tuple] | None = None, alert_side: str = "SHORT") -> dict:
+        progress=None, stop_flag=None, alerts: list[tuple] | None = None, alert_side: str = "SHORT",
+        opt_fetch=None) -> dict:
     if cfg.tf % base_tf:
         raise ValueError(f"signal timeframe {cfg.tf}m needs {cfg.tf}-minute history; cached data is {base_tf}-minute")
     by_sym: dict[str, dict[str, list[str]]] = {}
@@ -560,12 +561,22 @@ def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end:
     if cfg.nifty_gate:
         trades, gated = nifty_gate_filter(trades, store, start, end_x, base_tf)
         rejected += gated
+    opt_real = None
+    if cfg.instrument == "OPT" and cfg.opt_pricing == "kite":
+        if opt_fetch is None:
+            raise ValueError("real option prices need today's Kite session — log in, or set 'Backtest option prices' to modelled")
+        from .optreal import price_trades
+        opt_real = price_trades(trades, universe, store, opt_fetch, cfg, charges,
+                                (lambda i, n, s: progress(i, n, f"options {s}")) if progress else None, stop_flag)
     apply_portfolio(trades, cfg)
     days = sorted({t.day for t in trades})
     meta = {"start": start, "end": end, "stocks": len(syms) - len(missing), "missing": missing[:50],
             "base_tf": base_tf, "lot_sizes_as_of": universe.as_of if universe else None,
             "trading_days": len(store.x("SELECT DISTINCT substr(t,1,10) FROM candles WHERE t>=? AND t<?", (start, end_x)).fetchall()),
             "signal_days": len(days)}
+    meta["opt_pricing"] = cfg.opt_pricing
+    if opt_real is not None:
+        meta["opt_real"] = opt_real
     if alerts:
         meta["alerts"] = {"rows": sum(len(v) for d in by_sym.values() for v in d.values()), "stocks": len(by_sym),
                           "side": alert_side, "source": "uploaded alert file"}
@@ -573,8 +584,8 @@ def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end:
 
 
 class BacktestJob:
-    def __init__(self, store, settings, universe_fn):
-        self.store, self.s, self.universe_fn = store, settings, universe_fn
+    def __init__(self, store, settings, universe_fn, kite_fn=None):
+        self.store, self.s, self.universe_fn, self.kite_fn = store, settings, universe_fn, kite_fn or (lambda: None)
         self.thread: threading.Thread | None = None
         self.stop_flag = threading.Event()
 
@@ -609,8 +620,13 @@ class BacktestJob:
             if i % 10 == 0:
                 self.store.set("backtest_status", st)
         try:
+            kite = self.kite_fn()
+            fetch = None
+            if kite is not None and cfg.instrument == "OPT" and cfg.opt_pricing == "kite":
+                from .optreal import kite_fetcher
+                fetch = kite_fetcher(kite, self.s.rate_per_sec)
             res = run(self.store, self.universe_fn(), cfg, self.s.charges, start, end, self.s.history_tf, prog,
-                      self.stop_flag, alerts=alerts, alert_side=alert_side)
+                      self.stop_flag, alerts=alerts, alert_side=alert_side, opt_fetch=fetch)
             if self.stop_flag.is_set():
                 self.store.set("backtest_status", {"state": "CANCELLED"})
                 return

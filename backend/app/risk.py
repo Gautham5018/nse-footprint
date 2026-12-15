@@ -23,10 +23,22 @@ def opt_lots(cfg: StrategyConfig, premium: float, lot: int, delta: float, equity
     if premium <= 0 or lot <= 0:
         return 0
     if cfg.opt_sizing == "lots":
-        return cfg.opt_lots
-    if cfg.opt_sizing == "delta":
-        return max(round(equity_qty / (abs(delta) * lot)) if delta else 0, 0)
-    return max(math.floor(cfg.margin_per_trade / (premium * lot)), 0)
+        n = cfg.opt_lots
+    elif cfg.opt_sizing == "delta":
+        n = max(round(equity_qty / (abs(delta) * lot)) if delta else 0, 0)
+    else:
+        n = max(math.floor(cfg.margin_per_trade / (premium * lot)), 0)
+    if cfg.opt_max_premium > 0:                 # cap: fewer lots, or none — never forced up to a lot
+        n = min(n, math.floor(cfg.opt_max_premium / (premium * lot)))
+    return max(n, 0)
+
+
+def opt_trail_floor(cfg: StrategyConfig, entry: float, peak: float) -> float | None:
+    """Premium below which a long option exits: once the premium has gained opt_trail_act_pct %, keep
+    opt_trail_keep_pct % of the best gain. None while the trail is not armed (or off)."""
+    if cfg.opt_trail_act_pct <= 0 or not entry or peak - entry < entry * cfg.opt_trail_act_pct / 100:
+        return None
+    return entry + (peak - entry) * cfg.opt_trail_keep_pct / 100
 
 
 def ret5_before(daily: list[tuple], day: str) -> float | None:

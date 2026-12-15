@@ -35,6 +35,7 @@ CHOICES = {
     "stop_mode": ("extreme", "pct", "atr"),
     "eq_sizing": ("capital", "risk"),
     "opt_sizing": ("capital", "delta", "lots"),
+    "opt_pricing": ("modelled", "kite"),
     "trail_mode": ("none", "r", "bars"),
     "universe": ("fno", "custom"),
 }
@@ -93,7 +94,12 @@ SCHEMA = [
         ("opt_sizing", "Option sizing", "choice", list(CHOICES["opt_sizing"])),
         ("opt_lots", "Option lots (lots sizing)", "int", None),
         ("opt_roll_days", "Use next month if expiry within (days)", "int", None),
-        ("opt_hard_stop_pct", "Live option safety stop (premium −%)", "float", None),
+        ("opt_hard_stop_pct", "Option safety stop (premium −%)", "float", None),
+        ("opt_max_premium", "Skip if one lot's premium is above (₹, 0 = off)", "float", None),
+        ("opt_trail_act_pct", "Option trail starts when premium is up (%, 0 = off)", "float", None),
+        ("opt_trail_keep_pct", "Option trail keeps this share of the peak gain (%)", "float", None),
+        ("opt_max_stale_min", "Skip option if its last trade is older than (min, 0 = off)", "int", None),
+        ("opt_pricing", "Backtest option prices", "choice", list(CHOICES["opt_pricing"])),
         ("iv_mult", "Backtest IV = realised vol ×", "float", None),
         ("iv_floor_pct", "Backtest IV floor (%)", "float", None),
         ("opt_slippage_pct", "Backtest option slippage per side (%)", "float", None),
@@ -166,6 +172,11 @@ class StrategyConfig:
     opt_lots: int = env("OPT_LOTS", 1)
     opt_roll_days: int = env("OPT_ROLL_DAYS", 3)
     opt_hard_stop_pct: float = env("OPT_HARD_STOP_PCT", 40.0)
+    opt_max_premium: float = env("OPT_MAX_PREMIUM", 0.0)
+    opt_trail_act_pct: float = env("OPT_TRAIL_ACT_PCT", 0.0)
+    opt_trail_keep_pct: float = env("OPT_TRAIL_KEEP_PCT", 60.0)
+    opt_max_stale_min: int = env("OPT_MAX_STALE_MIN", 0)
+    opt_pricing: str = env("OPT_PRICING", "modelled")
     iv_mult: float = env("IV_MULT", 1.15)
     iv_floor_pct: float = env("IV_FLOOR_PCT", 25.0)
     opt_slippage_pct: float = env("OPT_SLIPPAGE_PCT", 0.5)
@@ -242,6 +253,10 @@ class StrategyConfig:
             raise ValueError("short EMA gap max must be 0 (off) or above the minimum gap")
         if not (0 <= self.stop_floor_pct <= 5):
             raise ValueError("stop_floor_pct must be 0–5")
+        if self.opt_trail_act_pct < 0 or not (0 < self.opt_trail_keep_pct < 100):
+            raise ValueError("option trail: start % must be ≥ 0 and keep % between 1 and 99")
+        if self.opt_max_premium < 0 or self.opt_max_stale_min < 0:
+            raise ValueError("option premium cap and staleness must be ≥ 0")
         if not (0 < self.opt_hard_stop_pct <= 100):
             raise ValueError("opt_hard_stop_pct must be 1–100")
 
@@ -251,6 +266,24 @@ class StrategyConfig:
 
 # Named settings bundles. Applying one only changes strategy settings: it never switches paper → live.
 PRESETS = {
+    "frvp_pe_options": {
+        "label": "FRVP PE options (buy ATM PE, % trail, ₹1L)",
+        "note": "Chartink FRVP PE alerts, Dec 1–14 2026, real Kite 1-minute put prices: 26 trades taken, +₹60.1k net, "
+                "PF 4.34 (all 31: +₹91.9k). Only 9 sessions and the trail was chosen on them — paper-trade first.",
+        "changes": {
+            "direction": "short", "tf": 5, "early_bars": 9, "early_move_min_pct": 0.0, "early_move_max_pct": 2.0,
+            "entry_start": "09:20", "entry_end": "10:00", "one_trade_per_stock": True, "require_strong": False,
+            "ema_len": 20, "short_ema_gap_pct": 0.75, "short_ema_gap_max_pct": 1.5, "rank_weak_first": True,
+            "stop_mode": "extreme", "stop_buffer_pct": 0.0, "stop_floor_pct": 0.3, "min_stop_pct": 0.0,
+            "max_stop_pct": 3.0, "short_stop_on_close": False, "target_r": 0.0, "breakeven_r": 0.0,
+            "trail_mode": "none", "square_off": "15:15",
+            "instrument": "OPT", "opt_sizing": "lots", "opt_lots": 1, "opt_max_premium": 33_000.0,
+            "opt_trail_act_pct": 20.0, "opt_trail_keep_pct": 60.0, "opt_max_stale_min": 15, "opt_hard_stop_pct": 40.0,
+            "opt_roll_days": 3, "opt_pricing": "kite", "opt_slippage_pct": 0.5,
+            "capital": 100_000.0, "max_open_positions": 3, "max_trades_per_day": 10, "max_daily_loss": 5_000.0,
+            "max_consecutive_losses": 10,
+        },
+    },
     "frvp_pe_final": {
         "label": "FRVP PE final (short, equity MIS, ₹1L)",
         "note": "Backtested on Chartink FRVP PE alerts 5 Nov–14 Dec 2026 (real candles): 94 trades, +₹26.7k net, "

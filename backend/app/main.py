@@ -188,6 +188,6 @@ class Supervisor:
 store = Store(str(Path(settings.data_dir) / "pocbreak.db"))
 engine = Engine(settings, store)
 history = HistoryJob(store, settings)
-backtests = BacktestJob(store, settings, lambda: engine.universe)
+backtests = BacktestJob(store, settings, lambda: engine.universe, lambda: engine.kite)
 supervisor = Supervisor(engine, history)
 app = build_app(engine, settings, history, backtests, on_startup=supervisor.start)

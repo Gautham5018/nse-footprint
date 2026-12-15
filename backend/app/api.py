@@ -270,11 +270,19 @@ def build_app(engine, settings, history=None, backtests=None, on_startup=None) -
             return {"rows": [], "note": "no stored candles yet — download history first"}
         key = (mode, days, engine.store.candle_coverage()["last"], len(closed), str(engine.cfg.to_dict()))
         if key not in daily_cache:
-            res = bt.run(engine.store, engine.universe, engine.cfg, settings.charges, ds[0], ds[-1], settings.history_tf)
+            fetch = None
+            if engine.kite is not None and engine.cfg.instrument == "OPT" and engine.cfg.opt_pricing == "kite":
+                from .optreal import kite_fetcher
+                fetch = kite_fetcher(engine.kite, settings.rate_per_sec)
+            cfg = engine.cfg if fetch or engine.cfg.opt_pricing != "kite" else engine.cfg.updated({"opt_pricing": "modelled"})
+            res = bt.run(engine.store, engine.universe, cfg, settings.charges, ds[0], ds[-1], settings.history_tf,
+                         opt_fetch=fetch)
             daily_cache.clear()
             daily_cache[key] = {"rows": daily_check(closed, res["trades"], ds), "from": ds[0], "to": ds[-1],
                                 "note": "Backtest = current live settings on stored Kite candles for the same days "
-                                        "(history refreshes after each close, so today appears after 15:45)."}
+                                        "(history refreshes after each close, so today appears after 15:45)."
+                                        + (" Option prices: REAL Kite candles." if cfg.instrument == "OPT" and cfg.opt_pricing == "kite"
+                                           else " Option prices: MODELLED." if cfg.instrument == "OPT" else "")}
         return daily_cache[key]
 
     @app.get("/api/journal/daily")

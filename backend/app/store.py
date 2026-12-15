@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS daily(sym TEXT, d TEXT, c REAL, PRIMARY KEY(sym, d));
 CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, created TEXT, name TEXT, config TEXT, summary TEXT, result TEXT);
 CREATE TABLE IF NOT EXISTS fut_daily(sym TEXT, d TEXT, c REAL, oi REAL, PRIMARY KEY(sym, d));
 CREATE TABLE IF NOT EXISTS daily_ohlc(sym TEXT, d TEXT, o REAL, h REAL, l REAL, c REAL, v REAL, PRIMARY KEY(sym, d));
+CREATE TABLE IF NOT EXISTS opt_candles(token INTEGER, t TEXT, o REAL, h REAL, l REAL, c REAL, v REAL, PRIMARY KEY(token, t));
+CREATE TABLE IF NOT EXISTS opt_fetched(token INTEGER, d TEXT, n INTEGER, PRIMARY KEY(token, d));
 CREATE INDEX IF NOT EXISTS ix_pos_day ON positions(day);
 CREATE INDEX IF NOT EXISTS ix_sig_day ON signals(day);
 CREATE INDEX IF NOT EXISTS ix_candles_t ON candles(t);
@@ -47,7 +49,8 @@ class Store:
 
     # columns added after the first release (ALTER TABLE is a no-op when they already exist)
     POSITION_COLUMNS = {"exp_entry": "REAL", "exp_exit": "REAL", "entry_spread_pct": "REAL", "exit_spread_pct": "REAL",
-                        "entry_slip_pct": "REAL", "exit_slip_pct": "REAL", "slip_cost": "REAL"}
+                        "entry_slip_pct": "REAL", "exit_slip_pct": "REAL", "slip_cost": "REAL",
+                        "opt_peak": "REAL"}
 
     def _migrate(self):
         have = {r[1] for r in self.db.execute("PRAGMA table_info(positions)").fetchall()}
@@ -138,6 +141,18 @@ class Store:
 
     def save_daily(self, sym: str, rows: list[tuple]):
         self.many("INSERT OR REPLACE INTO daily(sym,d,c) VALUES(?,?,?)", [(sym, *r) for r in rows])
+
+    def save_opt_candles(self, token: int, day: str, rows: list[tuple]):
+        """Real Kite 1-minute candles of one option contract for one day; an empty day is remembered too."""
+        self.many("INSERT OR REPLACE INTO opt_candles(token,t,o,h,l,c,v) VALUES(?,?,?,?,?,?,?)", [(token, *r) for r in rows])
+        self.x("INSERT OR REPLACE INTO opt_fetched(token,d,n) VALUES(?,?,?)", (token, day, len(rows)))
+
+    def opt_candles(self, token: int, day: str) -> list[tuple] | None:
+        """None = never fetched; [] = fetched, no trades that day."""
+        if not self.x("SELECT 1 FROM opt_fetched WHERE token=? AND d=?", (token, day)).fetchone():
+            return None
+        return [tuple(r) for r in self.x("SELECT t,o,h,l,c,v FROM opt_candles WHERE token=? AND t>=? AND t<? ORDER BY t",
+                                         (token, day, day + "~")).fetchall()]
 
     def save_fut_daily(self, sym: str, rows: list[tuple]):
         """rows: (d, close, oi) of the near-month future."""
