@@ -31,6 +31,8 @@ class Stock:
     tick_size: float
     lot_size: int
     options: list[Opt] = field(default_factory=list)
+    fut_token: int = 0          # near-month future (for OI); 0 when unknown
+    fut_symbol: str = ""
 
     def strike_step(self) -> float | None:
         """Most common gap between neighbouring strikes of the nearest expiry."""
@@ -56,9 +58,12 @@ class Stock:
         return min(cands, key=lambda o: (abs(o.strike - spot), o.strike))
 
 
+INDEX_SYM = "NIFTY 50"
+
+
 class Universe:
-    def __init__(self, stocks: dict[str, Stock], as_of: str):
-        self.stocks, self.as_of = stocks, as_of
+    def __init__(self, stocks: dict[str, Stock], as_of: str, index_token: int = 0):
+        self.stocks, self.as_of, self.index_token = stocks, as_of, index_token
 
     @classmethod
     def from_masters(cls, nfo: list[dict], nse: list[dict], today: date) -> "Universe":
@@ -77,14 +82,26 @@ class Universe:
                 st = stocks[name] = Stock(name, int(e["instrument_token"]), float(e["tick_size"]), int(r["lot_size"]))
             st.options.append(Opt(r["tradingsymbol"], int(r["instrument_token"]), exp.isoformat(), float(r["strike"]),
                                   r["instrument_type"], int(r["lot_size"]), float(r["tick_size"])))
+        futs: dict[str, tuple] = {}
+        for r in nfo:
+            if r.get("segment") != "NFO-FUT" or r.get("name") not in stocks or not r.get("expiry"):
+                continue
+            exp = r["expiry"] if isinstance(r["expiry"], date) else date.fromisoformat(str(r["expiry"])[:10])
+            if exp >= today and (r["name"] not in futs or exp < futs[r["name"]][0]):
+                futs[r["name"]] = (exp, int(r["instrument_token"]), r["tradingsymbol"])
+        for name, (_, tok, ts) in futs.items():
+            stocks[name].fut_token, stocks[name].fut_symbol = tok, ts
         for st in stocks.values():                      # keep the two nearest expiries (memory)
             keep = set(st.expiries()[:2])
             st.options = [o for o in st.options if o.expiry in keep]
-        return cls(stocks, today.isoformat())
+        idx = next((int(r["instrument_token"]) for r in nse
+                    if r.get("segment") == "INDICES" and r.get("tradingsymbol") == INDEX_SYM), 0)
+        return cls(stocks, today.isoformat(), idx)
 
     def save(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"as_of": self.as_of, "stocks": [asdict(s) for s in self.stocks.values()]}))
+        path.write_text(json.dumps({"as_of": self.as_of, "index_token": self.index_token,
+                                    "stocks": [asdict(s) for s in self.stocks.values()]}))
 
     @classmethod
     def load(cls, path: Path) -> "Universe | None":
@@ -95,12 +112,17 @@ class Universe:
         for s in d["stocks"]:
             opts = [Opt(**o) for o in s.pop("options")]
             stocks[s["sym"]] = Stock(**s, options=opts)
-        return cls(stocks, d["as_of"])
+        return cls(stocks, d["as_of"], int(d.get("index_token") or 0))
 
     def select(self, universe: str, custom: list[str]) -> list[Stock]:
         if universe == "custom" and custom:
             return [self.stocks[s] for s in custom if s in self.stocks]
         return sorted(self.stocks.values(), key=lambda s: s.sym)
+
+    def history_rows(self) -> list[tuple]:
+        """(sym, token, future token) for the history download, NIFTY 50 first when known."""
+        rows = [(INDEX_SYM, self.index_token, 0)] if self.index_token else []
+        return rows + [(s.sym, s.token, s.fut_token) for s in sorted(self.stocks.values(), key=lambda s: s.sym)]
 
     def by_token(self) -> dict[int, Stock]:
         return {s.token: s for s in self.stocks.values()}

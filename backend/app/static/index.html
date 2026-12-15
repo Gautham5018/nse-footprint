@@ -2,174 +2,258 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
 <title>POC Break — NSE F&amp;O</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<div id="login" class="login card" style="display:none">
-  <h3>POC Break — sign in</h3>
-  <div class="field"><label>Username</label><input id="lu" autocomplete="username"></div>
-  <div class="field" style="margin-top:8px"><label>Password</label><input id="lp" type="password" autocomplete="current-password"></div>
-  <div class="row" style="margin-top:12px"><button class="primary" id="lbtn">Sign in</button><span id="lerr" class="dn"></span></div>
+<!-- sign in -->
+<div id="login" class="login" hidden>
+  <form class="card" id="loginForm" autocomplete="on">
+    <div class="brandmark">POC Break<small>NSE F&amp;O · paper → live</small></div>
+    <label class="field"><span>Username</span><input id="lu" autocomplete="username" required></label>
+    <label class="field"><span>Password</span><input id="lp" type="password" autocomplete="current-password" required></label>
+    <button class="btn primary block" type="submit">Sign in</button>
+    <p class="err" id="lerr" role="alert"></p>
+  </form>
 </div>
 
-<div id="app" style="display:none">
-<header>
-  <div class="bar">
-    <span class="brand">POC Break</span>
-    <span class="pill" id="feed"><span class="dot"></span><span>—</span></span>
-    <span class="pill" id="clock">—</span>
-    <span class="spacer"></span>
-    <span class="pill" id="pnl">Day P&amp;L —</span>
-    <div class="segs" id="modeSeg"><button data-m="paper">Paper</button><button data-m="live">Live</button></div>
-    <label class="pill"><input type="checkbox" id="auto"> Auto-trade</label>
-    <button class="danger" id="kill">Kill switch</button>
-    <button id="resume" style="display:none">Resume</button>
-  </div>
-  <div id="simBanner" class="banner" style="display:none">SIMULATED FEED — synthetic ticks for testing the screen, not market data</div>
-  <div id="killBanner" class="banner" style="display:none;background:#3a1414;color:#ffb4ae">Kill switch active for today — entries blocked, paper mode</div>
-  <nav class="tabs">
-    <button data-t="live" class="on">Live</button>
-    <button data-t="trades">Trades &amp; P&amp;L</button>
-    <button data-t="bt">Backtest</button>
-    <button data-t="cfg">Strategy settings</button>
-  </nav>
-</header>
-
-<main>
-<!-- LIVE -->
-<section class="tab on" id="t-live">
-  <div class="grid g2">
-    <div class="grid">
-      <div class="card">
-        <h3><span id="chTitle">Select a stock from the scanner</span><span class="spacer"></span><span class="mut" id="chInfo"></span></h3>
-        <div class="chartwrap"><canvas id="chart" height="380"></canvas><div class="tip" id="chTip"></div></div>
-        <div class="legend"><span><i style="background:#f0b429"></i>POC (dynamic FRVP from 09:15)</span><span><i style="background:#4c9aff55"></i>Value area 70%</span><span><i style="background:#5aa9ff"></i>EMA</span><span><i style="background:#26a269"></i>Long signal</span><span><i style="background:#e5534b"></i>Short signal</span><span><i style="background:#d29922"></i>Stop</span></div>
-      </div>
-      <div class="card">
-        <h3>Scanner <span class="mut" id="scanCount"></span><span class="spacer"></span>
-          <label class="mut" style="font-weight:400"><input type="checkbox" id="onlyActive" checked> setups only</label></h3>
-        <div class="tw" style="max-height:440px"><table id="scan"><thead><tr>
-          <th class="l">Stock</th><th class="num">LTP</th><th class="num">Chg %</th><th class="num">Early drop</th><th class="num">Early rise</th>
-          <th class="num">POC</th><th class="num">vs POC</th><th class="l">Long</th><th class="l">Short</th></tr></thead><tbody></tbody></table></div>
-      </div>
+<div id="app" hidden>
+  <!-- top bar -->
+  <header class="topbar">
+    <div class="tb-left">
+      <span class="brand">POC Break</span>
+      <span class="chip" id="feedChip" title=""><i class="dot"></i><span>connecting…</span></span>
+      <span class="chip" id="niftyChip" title="NIFTY 50: last closed 1-minute candle vs today's open"><b>NIFTY</b><span>—</span></span>
+      <span class="chip mono" id="clockChip">—</span>
     </div>
-    <div class="grid" style="align-content:start">
-      <div class="card">
-        <h3>Day</h3>
+    <div class="tb-right">
+      <span class="chip strong" id="pnlChip">Day —</span>
+      <div class="seg" id="modeSeg" role="group" aria-label="Execution mode">
+        <button data-m="paper" aria-pressed="false">Paper</button><button data-m="live" aria-pressed="false">Live</button>
+      </div>
+      <label class="switch" title="Take every accepted signal automatically"><input type="checkbox" id="autoT"><span></span>Auto</label>
+      <button class="btn danger" id="killBtn" title="Exit everything, switch to paper, block entries today">Kill</button>
+      <button class="btn" id="resumeBtn" hidden>Resume</button>
+    </div>
+  </header>
+  <div id="banners">
+    <div class="banner warn" id="simBanner" hidden>SIMULATED FEED — synthetic ticks for testing the screen, not market data</div>
+    <div class="banner bad" id="killBanner" hidden>Kill switch active for today — entries blocked, paper mode</div>
+    <div class="banner bad" id="liveBanner" hidden>LIVE — real orders are placed in your Zerodha account</div>
+    <div class="banner info" id="connBanner" hidden></div>
+  </div>
+
+  <div class="shell">
+    <nav class="sidenav" id="nav" aria-label="Pages">
+      <a href="#live" data-p="live"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 4 7-9"/></svg><span>Live</span></a>
+      <a href="#watch" data-p="watch"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h6"/></svg><span>Watchlist</span></a>
+      <a href="#journal" data-p="journal"><svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z M8 10h8M8 14h8"/></svg><span>Journal</span></a>
+      <a href="#slip" data-p="slip"><svg viewBox="0 0 24 24"><path d="M4 18l6-6 3 3 7-7M14 8h6v6"/></svg><span>Slippage</span></a>
+      <a href="#bt" data-p="bt"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>Backtest</span></a>
+      <a href="#cfg" data-p="cfg"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg><span>Settings</span></a>
+    </nav>
+
+    <main id="main">
+      <!-- ================= LIVE ================= -->
+      <section class="page" id="p-live" hidden>
         <div class="kpis" id="dayKpis"></div>
-        <p class="note" id="dayNote"></p>
-      </div>
-      <div class="card">
-        <h3>Signals today</h3>
-        <div class="sigs" id="sigs"><div class="empty">No signals yet</div></div>
-      </div>
-      <div class="card">
-        <h3>Open positions</h3>
-        <div class="tw"><table id="openT"><thead><tr><th class="l">Stock</th><th class="l">Side</th><th class="l">Instrument</th><th class="num">Qty</th>
-          <th class="num">Entry</th><th class="num">Spot</th><th class="num">Stop</th><th class="num">R</th><th class="num">P&amp;L</th><th></th></tr></thead><tbody></tbody></table></div>
-      </div>
-      <div class="card">
-        <h3>Closed today</h3>
-        <div class="tw"><table id="closedT"><thead><tr><th class="l">Stock</th><th class="l">Side</th><th class="l">Inst</th><th class="num">Entry</th><th class="num">Exit</th><th class="l">Reason</th><th class="num">Net</th></tr></thead><tbody></tbody></table></div>
-      </div>
-    </div>
-  </div>
-</section>
+        <p class="sub" id="dayNote"></p>
+        <div class="cols">
+          <div class="col-main">
+            <div class="card">
+              <div class="card-h"><h2 id="chTitle">Chart</h2><span class="muted small" id="chInfo"></span></div>
+              <div class="chartbox"><canvas id="chart" data-h="380"></canvas><div class="tip" id="chTip"></div></div>
+              <div class="legend"><span><i style="--c:#f0b429"></i>POC</span><span><i style="--c:#4c9aff55"></i>Value area 70%</span><span><i style="--c:#5aa9ff"></i>EMA</span><span><i style="--c:var(--up)"></i>Long</span><span><i style="--c:var(--dn)"></i>Short</span><span><i style="--c:var(--warn)"></i>Stop</span></div>
+            </div>
+            <div class="card">
+              <div class="card-h"><h2>Scanner <span class="muted small" id="scanCount"></span></h2>
+                <div class="tools"><input class="search" id="scanQ" placeholder="Find stock" aria-label="Find stock"><label class="check"><input type="checkbox" id="onlyActive" checked> setups only</label></div></div>
+              <div class="tw tall"><table id="scanT"></table></div>
+            </div>
+          </div>
+          <div class="col-side">
+            <div class="card">
+              <div class="card-h"><h2>Signals today</h2></div>
+              <div class="list" id="sigList"></div>
+            </div>
+            <div class="card">
+              <div class="card-h"><h2>Open positions</h2></div>
+              <div class="tw"><table id="openT"></table></div>
+            </div>
+            <div class="card">
+              <div class="card-h"><h2>Closed today</h2></div>
+              <div class="tw"><table id="closedT"></table></div>
+            </div>
+          </div>
+        </div>
+      </section>
 
-<!-- TRADES -->
-<section class="tab" id="t-trades">
-  <div class="row" style="margin-bottom:10px"><div class="segs" id="jSeg"><button data-m="all" class="on">All</button><button data-m="paper">Paper</button><button data-m="live">Live</button></div>
-    <div class="segs" id="pSeg"><button data-p="daily" class="on">Daily</button><button data-p="weekly">Weekly</button><button data-p="monthly">Monthly</button></div></div>
-  <div class="card" style="margin-bottom:12px"><div class="kpis" id="jKpis"></div></div>
-  <div class="grid g2">
-    <div class="card"><h3>Cumulative net P&amp;L</h3><div class="chartwrap"><canvas id="jCurve" height="240"></canvas><div class="tip" id="jTip"></div></div></div>
-    <div class="card"><h3>By period</h3><div class="tw" style="max-height:280px"><table id="jPer"><thead><tr><th class="l">Period</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Net</th><th class="num">Cumulative</th></tr></thead><tbody></tbody></table></div></div>
-  </div>
-  <div class="card" style="margin-top:12px"><h3>By side and instrument</h3><div class="tw"><table id="jGrp"><thead><tr><th class="l">Side</th><th class="l">Instrument</th><th class="l">Mode</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">Profit factor</th><th class="num">Net</th></tr></thead><tbody></tbody></table></div></div>
-  <div class="card" style="margin-top:12px"><h3>Trades</h3><div class="tw"><table id="jTr"><thead><tr><th class="l">Day</th><th class="l">Stock</th><th class="l">Side</th><th class="l">Inst</th><th class="l">Mode</th><th class="l">Contract</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="l">Reason</th><th class="num">Gross</th><th class="num">Charges</th><th class="num">Net</th></tr></thead><tbody></tbody></table></div></div>
-  <div class="grid g2" style="margin-top:12px">
-    <div class="card"><h3>Signal log</h3><div class="tw" style="max-height:360px"><table id="jSig"><thead><tr><th class="l">Day</th><th class="l">Time</th><th class="l">Stock</th><th class="l">Side</th><th class="num">Entry</th><th class="num">Stop %</th><th class="l">Status</th></tr></thead><tbody></tbody></table></div></div>
-    <div class="card"><h3>Events</h3><div class="tw" style="max-height:360px"><table id="jEv"><thead><tr><th class="l">Time</th><th class="l">Event</th><th class="l">Stock</th><th class="l">Details</th></tr></thead><tbody></tbody></table></div></div>
-  </div>
-</section>
+      <!-- ================= WATCHLIST ================= -->
+      <section class="page" id="p-watch" hidden>
+        <div class="page-h"><h1>Pre-market watchlist</h1>
+          <div class="tools"><button class="btn" id="wRefresh">Refresh</button></div></div>
+        <p class="sub" id="wNote"></p>
+        <div class="kpis" id="wKpis"></div>
+        <div class="card">
+          <div class="card-h"><div class="chips" id="wFilters">
+            <button class="fchip on" data-f="all">All</button><button class="fchip" data-f="pe">PE candidates</button>
+            <button class="fchip" data-f="down">Downtrend</button><button class="fchip" data-f="sb">Short buildup</button></div>
+            <div class="tools"><input class="search" id="wQ" placeholder="Find stock" aria-label="Find stock"></div></div>
+          <div class="state" id="wState"></div>
+          <div class="tw tall"><table id="wT"></table></div>
+        </div>
+      </section>
 
-<!-- BACKTEST -->
-<section class="tab" id="t-bt">
-  <div class="card" style="margin-bottom:12px">
-    <h3>Historical data <span class="mut" id="hInfo"></span><span class="spacer"></span><button id="hDl">Download / update</button><button id="hCancel" style="display:none">Cancel</button></h3>
-    <div id="hWhy" class="banner" style="display:none;border-radius:8px;margin-bottom:8px;text-align:left"></div>
-    <div class="row"><div class="progress"><div id="hBar"></div></div><span class="mut" id="hStat"></span></div>
-    <p class="note">Real Kite 5-minute candles for every F&amp;O stock, about 6 months, cached on the server and updated automatically after each close. Needs today's Kite login.</p>
-  </div>
-  <div class="card" style="margin-bottom:12px">
-    <h3>Run a backtest</h3>
-    <div class="row" style="margin-bottom:10px">
-      <div class="field"><label>From</label><input type="date" id="bFrom"></div>
-      <div class="field"><label>To</label><input type="date" id="bTo"></div>
-      <div class="field" style="flex:1;min-width:180px"><label>Name (optional)</label><input id="bName" placeholder="e.g. shorts, 11:00 cutoff, puts"></div>
-      <div class="field"><label>&nbsp;</label><div class="row"><button class="primary" id="bRun">Run backtest</button><button id="bCancel" style="display:none">Cancel</button><button id="bReset" title="Copy the live strategy settings into this form">Load live settings</button><button id="bPreset" title="Load the preset chosen on the Settings tab into this form">Load preset</button></div></div>
-    </div>
-    <div class="row" style="margin-bottom:10px">
-      <div class="field"><label>Alert file (optional, CSV)</label><input type="file" id="bAlerts" accept=".csv,text/csv"></div>
-      <div class="field"><label>Alerts are</label><select id="bSide"><option value="SHORT">PE / short</option><option value="LONG">CE / long</option></select></div>
-      <div class="field"><label>&nbsp;</label><button id="bAlertsClear">Clear file</button></div>
-      <span class="mut" id="bAlertInfo">With a file, only its stocks and alert times are traded (entry at the open of the candle stamped with the alert time); dates may be left blank.</span>
-    </div>
-    <div class="row"><div class="progress"><div id="bBar"></div></div><span class="mut" id="bStat"></span></div>
-    <details style="margin-top:8px"><summary>Strategy, exits, sizing and risk settings for this run (changed fields are highlighted)</summary><div id="bForm" style="margin-top:8px"></div></details>
-  </div>
-  <div id="bRes" style="display:none">
-    <div class="card" style="margin-bottom:12px">
-      <h3><span id="rTitle"></span><span class="spacer"></span><a id="rCsv" href="#">Download trades CSV</a><button class="small" id="rApply">Use these settings live</button></h3>
-      <div class="kpis" id="rKpis"></div>
-      <p class="note" id="rNote"></p>
-    </div>
-    <div class="grid g2">
-      <div class="card"><h3>Cumulative net P&amp;L by day</h3>
-        <div class="legend"><span><i style="background:#4c9aff"></i>Chosen instrument</span><span><i style="background:#8b98a7"></i>Equity (MIS)</span><span><i style="background:#c38bff"></i>ATM options (modelled)</span></div>
-        <div class="chartwrap"><canvas id="rCurve" height="260"></canvas><div class="tip" id="rTip"></div></div></div>
-      <div class="card"><h3>Equity vs options (same trades)</h3><div class="tw"><table id="rCmp"><thead><tr><th class="l"></th><th class="num">Equity MIS</th><th class="num">ATM options</th></tr></thead><tbody></tbody></table></div>
-        <h3 style="margin-top:12px">Signal funnel</h3><div class="tw"><table id="rFun"><tbody></tbody></table></div></div>
-    </div>
-    <div class="card" style="margin-top:12px"><h3>Breakdowns <span class="spacer"></span><select id="rBd"></select></h3>
-      <div class="tw"><table id="rBdT"><thead><tr><th class="l">Group</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">Sum R</th><th class="num">Profit factor</th><th class="num">Net (chosen)</th><th class="num">Equity net</th><th class="num">Options net</th></tr></thead><tbody></tbody></table></div></div>
-    <div class="card" style="margin-top:12px"><h3>Trades <span class="spacer"></span>
-      <select id="rFilt"><option value="taken">Taken</option><option value="skipped">Skipped by risk limits</option><option value="all">All</option></select>
-      <select id="rSide"><option value="">Both sides</option><option>LONG</option><option>SHORT</option></select>
-      <input id="rSym" placeholder="Stock" style="width:110px"></h3>
-      <div class="tw"><table id="rTr"><thead><tr>
-        <th class="l sort" data-k="day">Day</th><th class="l sort" data-k="sym">Stock</th><th class="l sort" data-k="side">Side</th><th class="l sort" data-k="entry_t">In</th>
-        <th class="num sort" data-k="entry">Entry</th><th class="num sort" data-k="stop_pct">Stop %</th><th class="num sort" data-k="move_pct">Early move</th>
-        <th class="l sort" data-k="exit_t">Out</th><th class="l sort" data-k="exit_reason">Exit</th><th class="num sort" data-k="r_mult">R</th><th class="num sort" data-k="mfe_r">MFE R</th>
-        <th class="num sort" data-k="eq_qty">Shares</th><th class="num sort" data-k="eq_net">Equity net</th>
-        <th class="l">Option</th><th class="num sort" data-k="opt_lots">Lots</th><th class="num sort" data-k="opt_in">Prem in</th><th class="num sort" data-k="opt_out">Prem out</th><th class="num sort" data-k="opt_net">Option net</th>
-        <th class="l sort" data-k="skip">Skipped</th></tr></thead><tbody></tbody></table></div></div>
-  </div>
-  <div class="card" style="margin-top:12px"><h3>Saved runs</h3>
-    <div class="tw"><table id="runs"><thead><tr><th class="l">#</th><th class="l">Name</th><th class="l">Created</th><th class="l">Inst</th><th class="l">Dir</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">PF</th><th class="num">Max DD</th><th class="num">Net (chosen)</th><th class="num">Equity net</th><th class="num">Options net</th><th></th></tr></thead><tbody></tbody></table></div>
-  </div>
-</section>
+      <!-- ================= JOURNAL ================= -->
+      <section class="page" id="p-journal" hidden>
+        <div class="page-h"><h1>Journal</h1>
+          <div class="tools">
+            <div class="seg" id="jMode"><button data-v="all" class="on">All</button><button data-v="paper">Paper</button><button data-v="live">Live</button></div>
+            <div class="seg" id="jTabs"><button data-v="pnl" class="on">P&amp;L</button><button data-v="daily">Daily check</button><button data-v="log">Signals &amp; events</button></div>
+          </div></div>
+        <div class="state" id="jState"></div>
+        <div id="jPnl">
+          <div class="kpis" id="jKpis"></div>
+          <div class="grid2">
+            <div class="card"><div class="card-h"><h2>Cumulative net P&amp;L</h2></div><div class="chartbox"><canvas id="jCurve" data-h="240"></canvas><div class="tip"></div></div></div>
+            <div class="card"><div class="card-h"><h2>By period</h2><div class="seg sm" id="jPer"><button data-v="daily" class="on">Day</button><button data-v="weekly">Week</button><button data-v="monthly">Month</button></div></div>
+              <div class="tw"><table id="jPerT"></table></div></div>
+          </div>
+          <div class="card"><div class="card-h"><h2>By side and instrument</h2></div><div class="tw"><table id="jGrpT"></table></div></div>
+          <div class="card"><div class="card-h"><h2>Closed trades</h2><div class="tools"><input class="search" id="jQ" placeholder="Find stock"></div></div><div class="tw tall"><table id="jTrT"></table></div></div>
+        </div>
+        <div id="jDaily" hidden>
+          <div class="card">
+            <div class="card-h"><h2>Paper vs backtest, day by day</h2>
+              <div class="tools"><select id="jDays" aria-label="Days"><option value="10">10 days</option><option value="20" selected>20 days</option><option value="40">40 days</option><option value="60">60 days</option></select>
+                <button class="btn" id="jDailyRun">Recompute</button><a class="btn" id="jDailyCsv" href="#">CSV</a></div></div>
+            <p class="sub" id="jDailyNote"></p>
+            <div class="kpis" id="jDailyKpis"></div>
+            <div class="tw tall"><table id="jDailyT"></table></div>
+          </div>
+        </div>
+        <div id="jLog" hidden>
+          <div class="grid2">
+            <div class="card"><div class="card-h"><h2>Signal log</h2></div><div class="tw tall"><table id="jSigT"></table></div></div>
+            <div class="card"><div class="card-h"><h2>Events</h2></div><div class="tw tall"><table id="jEvT"></table></div></div>
+          </div>
+        </div>
+      </section>
 
-<!-- SETTINGS -->
-<section class="tab" id="t-cfg">
-  <div class="card">
-    <h3>Live strategy settings<span class="spacer"></span><select id="cPreset" title="Settings bundles"></select><button id="cPresetApply" title="Apply this preset to the live settings (PAPER mode only)">Apply preset</button><button id="cDefaults">Reset to defaults</button><button class="primary" id="cSave">Save</button></h3>
-    <p class="note">These rules drive the live scanner and trading. Saving rebuilds today's setups from today's candles; signals found by that replay are shown but never traded. The backtest form starts from these values.</p>
-    <div id="cForm"></div>
+      <!-- ================= SLIPPAGE ================= -->
+      <section class="page" id="p-slip" hidden>
+        <div class="page-h"><h1>Slippage tracker</h1>
+          <div class="tools"><div class="seg" id="sMode"><button data-v="all" class="on">All</button><button data-v="paper">Paper</button><button data-v="live">Live</button></div>
+            <a class="btn" id="sCsv" href="#">CSV</a></div></div>
+        <p class="sub">Fill vs the price the strategy and backtest assume, as % of price; positive = worse for you. Entry reference: the signal candle close (equity) or option LTP at the decision. Exit reference: the stop or target level when hit, otherwise the price at the exit decision. Paper fills use the live best bid/ask.</p>
+        <div class="state" id="sState"></div>
+        <div class="kpis" id="sKpis"></div>
+        <div class="grid2">
+          <div class="card"><div class="card-h"><h2>Round trip per trade</h2></div><div class="chartbox"><canvas id="sChart" data-h="220"></canvas><div class="tip"></div></div></div>
+          <div class="card"><div class="card-h"><h2>By exit reason</h2></div><div class="tw"><table id="sReasonT"></table></div></div>
+        </div>
+        <div class="card"><div class="card-h"><h2>Trades</h2></div><div class="tw tall"><table id="sTrT"></table></div></div>
+      </section>
+
+      <!-- ================= BACKTEST ================= -->
+      <section class="page" id="p-bt" hidden>
+        <div class="page-h"><h1>Backtest</h1></div>
+        <div class="card">
+          <div class="card-h"><h2>Historical data <span class="muted small" id="hInfo"></span></h2>
+            <div class="tools"><button class="btn" id="hDl">Download / update</button><button class="btn" id="hCancel" hidden>Cancel</button></div></div>
+          <div class="callout" id="hWhy" hidden></div>
+          <div class="progress"><div id="hBar"></div></div><div class="muted small" id="hStat"></div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>Run</h2>
+            <div class="tools"><button class="btn" id="bReset" title="Copy the live settings into this form">Load live settings</button>
+              <select id="bPresetSel" aria-label="Preset"></select><button class="btn" id="bPreset">Load preset</button></div></div>
+          <div class="formrow">
+            <label class="field"><span>From</span><input type="date" id="bFrom"></label>
+            <label class="field"><span>To</span><input type="date" id="bTo"></label>
+            <label class="field grow"><span>Name</span><input id="bName" placeholder="e.g. shorts, 10:00 cutoff, NIFTY gate"></label>
+          </div>
+          <div class="drop" id="bDrop">
+            <input type="file" id="bAlerts" accept=".csv,text/csv" hidden>
+            <div><b>Alert file (optional)</b> — drop a Chartink CSV here or <button class="linkbtn" id="bPick">choose a file</button>. Only its stocks and alert times are traded; entry at the open of the candle stamped with the alert time.</div>
+            <div class="row"><span class="muted small" id="bAlertInfo"></span>
+              <select id="bSide" aria-label="Alert side"><option value="SHORT">PE / short</option><option value="LONG">CE / long</option></select>
+              <button class="btn sm" id="bAlertsClear" hidden>Clear</button></div>
+          </div>
+          <details class="disclosure"><summary>Strategy, exits, sizing and risk for this run <span class="muted small" id="bChanged"></span></summary><div id="bForm"></div></details>
+          <div class="runbar"><button class="btn primary" id="bRun">Run backtest</button><button class="btn" id="bCancel" hidden>Cancel</button>
+            <div class="progress grow"><div id="bBar"></div></div><span class="muted small" id="bStat"></span></div>
+        </div>
+
+        <div id="bRes" hidden>
+          <div class="card">
+            <div class="card-h"><h2 id="rTitle"></h2><div class="tools"><a class="btn" id="rCsv" href="#">Trades CSV</a><button class="btn" id="rApply">Use these settings live</button></div></div>
+            <div class="kpis" id="rKpis"></div>
+            <p class="sub" id="rNote"></p>
+            <div class="seg" id="rTabs"><button data-v="ov" class="on">Overview</button><button data-v="rob">Robustness</button><button data-v="bd">Breakdowns</button><button data-v="tr">Trades</button></div>
+          </div>
+          <div id="rOv">
+            <div class="grid2">
+              <div class="card"><div class="card-h"><h2>Cumulative net P&amp;L by day</h2></div>
+                <div class="legend"><span><i style="--c:#4c9aff"></i>Chosen</span><span><i style="--c:#8b98a7"></i>Equity MIS</span><span><i style="--c:#c38bff"></i>ATM options (MODELLED)</span></div>
+                <div class="chartbox"><canvas id="rCurve" data-h="260"></canvas><div class="tip"></div></div></div>
+              <div class="card"><div class="card-h"><h2>Equity vs options (same trades)</h2></div><div class="tw"><table id="rCmpT"></table></div>
+                <div class="card-h"><h2>Signal funnel</h2></div><div class="tw"><table id="rFunT"></table></div></div>
+            </div>
+          </div>
+          <div id="rRob" hidden>
+            <div class="kpis" id="rbKpis"></div>
+            <div class="grid2">
+              <div class="card"><div class="card-h"><h2>Monte Carlo: net P&amp;L (resampled trades)</h2></div><div class="chartbox"><canvas id="mcNet" data-h="220"></canvas><div class="tip"></div></div><p class="sub" id="mcNetNote"></p></div>
+              <div class="card"><div class="card-h"><h2>Monte Carlo: max drawdown (shuffled order)</h2></div><div class="chartbox"><canvas id="mcDd" data-h="220"></canvas><div class="tip"></div></div><p class="sub" id="mcDdNote"></p></div>
+            </div>
+            <div class="grid2">
+              <div class="card"><div class="card-h"><h2>Week by week</h2></div><div class="chartbox"><canvas id="rbWeek" data-h="200"></canvas><div class="tip"></div></div><div class="tw"><table id="rbWeekT"></table></div></div>
+              <div class="card"><div class="card-h"><h2>Halves and big-winner dependence</h2></div><div class="tw"><table id="rbHalfT"></table></div><div class="tw"><table id="rbConcT"></table></div><p class="sub">“Without top N” removes the N most profitable trades. If the total turns negative after a handful, the result depends on rare outliers.</p></div>
+            </div>
+          </div>
+          <div id="rBd" hidden>
+            <div class="card"><div class="card-h"><h2>Breakdowns</h2><select id="rBdSel" aria-label="Breakdown"></select></div><div class="tw"><table id="rBdT"></table></div></div>
+          </div>
+          <div id="rTr" hidden>
+            <div class="card"><div class="card-h"><h2>Trades</h2>
+              <div class="tools"><select id="rFilt"><option value="taken">Taken</option><option value="skipped">Skipped by risk limits</option><option value="all">All</option></select>
+                <select id="rSide"><option value="">Both sides</option><option>LONG</option><option>SHORT</option></select><input class="search" id="rSym" placeholder="Stock"></div></div>
+              <div class="tw tall"><table id="rTrT"></table></div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>Saved runs</h2></div>
+          <div class="tw"><table id="runsT"></table></div>
+        </div>
+      </section>
+
+      <!-- ================= SETTINGS ================= -->
+      <section class="page" id="p-cfg" hidden>
+        <div class="page-h"><h1>Strategy settings</h1>
+          <div class="tools"><select id="cPreset" aria-label="Preset"></select><button class="btn" id="cPresetApply">Apply preset</button></div></div>
+        <p class="sub">These rules drive the live scanner and trading, and are the starting point of every backtest. Saving rebuilds today's setups from today's candles; signals found by that replay are shown but never traded. Presets can only be applied in PAPER mode.</p>
+        <p class="sub" id="cPresetNote"></p>
+        <div id="cForm"></div>
+        <div class="savebar" id="cBar" hidden><span id="cBarTxt"></span><span class="grow"></span><button class="btn" id="cRevert">Revert</button><button class="btn" id="cDefaults">Defaults</button><button class="btn primary" id="cSave">Save</button></div>
+      </section>
+    </main>
   </div>
-</section>
-</main>
 </div>
 
-<div class="modal" id="liveModal"><div class="box">
-  <h3>Switch to LIVE trading</h3>
-  <p class="note">Real orders will be placed in your Zerodha account (MIS equity, or ATM option buys) with today's Kite session. Type <b>GO LIVE</b> to confirm.</p>
-  <input id="liveTxt" style="width:100%" placeholder="GO LIVE">
-  <div class="row" style="margin-top:12px;justify-content:flex-end"><button id="liveNo">Cancel</button><button class="danger" id="liveYes">Go live</button></div>
-</div></div>
-<div class="toast" id="toast"></div>
+<!-- dialogs -->
+<div class="modal" id="dlg" hidden role="dialog" aria-modal="true" aria-labelledby="dlgT">
+  <div class="box">
+    <h3 id="dlgT"></h3>
+    <div class="dlg-body" id="dlgB"></div>
+    <input id="dlgIn" hidden autocomplete="off">
+    <div class="row end"><button class="btn" id="dlgNo">Cancel</button><button class="btn primary" id="dlgOk">OK</button></div>
+  </div>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -88,7 +88,7 @@ class Supervisor:
         """First run: download the backtest history right away. Then: refresh it after each close."""
         if not self.e.universe or self.history.running():
             return
-        syms = [(s.sym, s.token) for s in self.e.universe.stocks.values()]
+        syms = self.e.universe.history_rows()
         if not self.e.store.candle_coverage()["candles"] and not self.e.store.get("history_first_started"):
             if self.history.start(self.e.kite, syms)[0]:
                 self.e.store.set("history_first_started", True)
@@ -137,6 +137,17 @@ class Supervisor:
                     bars.append(Bar(t, float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"])))
             out[st.sym] = bars
         self.e.warmup(out)
+        u = self.e.universe
+        if u and u.index_token:                 # NIFTY 50 1-minute candles so far (NIFTY gate, header)
+            rl.wait()
+            try:
+                rows = kite.historical_data(u.index_token, start.replace(tzinfo=None), now.replace(tzinfo=None), KITE_INTERVAL[1])
+                bars = [Bar(t, float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), 0.0)
+                        for r in rows if (t := datetime.fromisoformat(_iso(r["date"])).replace(tzinfo=IST))
+                        + timedelta(minutes=1) <= datetime.now(IST)]
+                self.e.warmup_index(bars)
+            except Exception as e:
+                log.warning("warm-up NIFTY: %s", e)
 
     def _start_kite(self, tok):
         from kiteconnect import KiteConnect
@@ -160,7 +171,8 @@ class Supervisor:
             self.e.attach_live(kite)
             self.e.token_ok = True
             self._warmup(kite)
-            self.feed = KiteFeed(settings.kite_api_key, tok, list(self.e.stocks), self.e.on_ticks, self.status)
+            toks = list(self.e.stocks) + ([u.index_token] if u.index_token else [])
+            self.feed = KiteFeed(settings.kite_api_key, tok, toks, self.e.on_ticks, self.status, settings.stock_depth)
             for t in self.e.opt_tokens:
                 self.feed.full.add(t)
             self.e.feed = self.feed

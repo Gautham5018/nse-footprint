@@ -64,6 +64,7 @@ SCHEMA = [
         ("long_ema_gap_pct", "Long: break candle closes ≥ % below EMA (0 = off)", "float", None),
         ("short_ema_gap_max_pct", "Short: skip if break candle closes > % above EMA (0 = off)", "float", None),
         ("rank_weak_first", "Same-candle signals: weakest 5-day stock first", "bool", None),
+        ("nifty_gate", "NIFTY gate: shorts only when NIFTY is below its open (longs: above)", "bool", None),
     ]),
     ("Stop & exits", [
         ("stop_mode", "Stop", "choice", list(CHOICES["stop_mode"])),
@@ -137,6 +138,7 @@ class StrategyConfig:
     long_ema_gap_pct: float = env("LONG_EMA_GAP_PCT", 0.0)
     short_ema_gap_max_pct: float = env("SHORT_EMA_GAP_MAX_PCT", 0.0)
     rank_weak_first: bool = env("RANK_WEAK_FIRST", False)
+    nifty_gate: bool = env("NIFTY_GATE", False)
     # stop & exits
     stop_mode: str = env("STOP_MODE", "extreme")
     stop_pct: float = env("STOP_PCT", 1.0)
@@ -304,7 +306,8 @@ class Settings:
     nta_database_url: str = env("NTA_DATABASE_URL", "")    # read-only: reuse nse-trading-agent's daily Kite login
     history_days: int = env("HISTORY_DAYS", 183)           # backtest data kept (5-minute candles)
     history_tf: int = env("HISTORY_TF", 5)
-    rate_per_sec: float = env("KITE_RATE_PER_SEC", 2.5)    # historical API calls per second (Kite limit is 3)
+    rate_per_sec: float = env("KITE_RATE_PER_SEC", 2.5)
+    stock_depth: bool = env("STOCK_DEPTH", True)          # stream stocks in FULL mode (bid/ask) for fills + slippage    # historical API calls per second (Kite limit is 3)
     app_username: str = env("APP_USERNAME", "gautham")
     app_password_hash: str = env("APP_PASSWORD_HASH", "")  # sha256 hex of the password
     session_secret: str = env("SESSION_SECRET", "dev-secret-change-me")

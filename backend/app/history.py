@@ -62,7 +62,8 @@ class HistoryJob:
     def running(self) -> bool:
         return bool(self.thread and self.thread.is_alive())
 
-    def start(self, kite, symbols: list[tuple[str, int]]) -> tuple[bool, str]:
+    def start(self, kite, symbols: list[tuple]) -> tuple[bool, str]:
+        """symbols: (sym, token) or (sym, token, near-month future token or 0). Index rows use their index token."""
         if self.running():
             return False, "download already running"
         if kite is None:
@@ -88,6 +89,15 @@ class HistoryJob:
                 raise
         return []
 
+    def _call_oi(self, kite, token, a, b):
+        for attempt in range(3):
+            self.rl.wait()
+            try:
+                return kite.historical_data(token, a, b, "day", continuous=False, oi=True)
+            except Exception:
+                time.sleep(1.5 * (attempt + 1))
+        return []
+
     def _run(self, kite, symbols):
         tf = self.s.history_tf
         now = datetime.now(IST)
@@ -95,7 +105,9 @@ class HistoryJob:
         n, errors, added = len(symbols), 0, 0
         st = {"state": "RUNNING", "done": 0, "total": n, "errors": 0, "started": now.isoformat(), "sym": ""}
         self.store.set("history_status", st)
-        for i, (sym, token) in enumerate(symbols):
+        for i, row in enumerate(symbols):
+            sym, token = row[0], row[1]
+            fut = row[2] if len(row) > 2 else 0
             if self.stop_flag.is_set():
                 break
             st.update(done=i, sym=sym)
@@ -119,6 +131,12 @@ class HistoryJob:
                 d0 = date.today() - timedelta(days=self.s.history_days + 60)
                 drows = self._call(kite, token, d0, date.today(), "day")
                 self.store.save_daily(sym, [(_iso(r["date"])[:10], float(r["close"])) for r in drows])
+                self.store.save_daily_ohlc(sym, [(_iso(r["date"])[:10], float(r["open"]), float(r["high"]), float(r["low"]),
+                                                  float(r["close"]), float(r.get("volume") or 0)) for r in drows])
+                if fut:
+                    frows = self._call_oi(kite, fut, date.today() - timedelta(days=20), date.today())
+                    self.store.save_fut_daily(sym, [(_iso(r["date"])[:10], float(r["close"]), float(r.get("oi") or 0))
+                                                    for r in frows])
             except Exception as e:
                 errors += 1
                 st["errors"] = errors

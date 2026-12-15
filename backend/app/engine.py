@@ -21,6 +21,22 @@ from .store import Store
 from .strategy import Bar, DaySetup, Exits
 
 log = logging.getLogger("engine")
+
+
+def spread_pct(book) -> float | None:
+    """Bid-ask spread as % of mid; None when depth is unknown."""
+    bid, ask = book[0], book[1]
+    if bid > 0 and ask > 0 and ask >= bid:
+        return round((ask - bid) / ((ask + bid) / 2) * 100, 4)
+    return None
+
+
+def adverse_pct(side: str, expected, filled) -> float | None:
+    """Fill vs expected price, % — positive = worse for us (paid more on a BUY, got less on a SELL)."""
+    if not expected or not filled:
+        return None
+    d = (filled - expected) / expected * 100
+    return round(d if side == "BUY" else -d, 4)
 RANK_WAIT_S = 6   # seconds after a candle ends to collect same-candle signals before ranking (rank_weak_first)
 
 
@@ -83,6 +99,8 @@ class Engine:
         self.open_syms: set[str] = set()
         self.ema_seeds: dict = {}
         self.auto_q: list[tuple] = []                   # (due, ret5, sid) auto signals waiting for same-candle peers
+        self.index_cb = CandleBuilder(1)                # NIFTY 50 1-minute candles (for the NIFTY gate and the header)
+        self.index_bars: list[Bar] = []
         self._restore_exits()
         self._refresh_open()
 
@@ -164,6 +182,8 @@ class Engine:
         self.agg = {}
         for b in self.minute.values():
             b.cur = None
+        self.index_bars = []
+        self.index_cb.cur = None
         self.store.event("NEW_DAY", day=d.isoformat())
 
     def warmup(self, minutes: dict[str, list[Bar]]):
@@ -184,12 +204,50 @@ class Engine:
                 self.warming = False
             self.version += 1
 
+    def warmup_index(self, bars: list[Bar]):
+        with self.lock:
+            if bars and self.day != bars[0].t.date():
+                self._new_day(bars[0].t.date())
+            self.index_bars = list(bars)
+            if bars:
+                self.index_cb.seed(bars[-1])
+
+    def nifty_state(self) -> dict:
+        """NIFTY 50 today: open = first 1-minute candle's open, last = last CLOSED candle's close (no forming data)."""
+        b = self.index_bars
+        tok = self.universe.index_token if self.universe else 0
+        ltp = self.ltp(tok) if tok else 0.0
+        if not b:
+            return {"available": bool(tok and ltp), "ltp": ltp or None, "open": None, "last_close": None,
+                    "chg_pct": None, "below_open": None}
+        o, c = b[0].o, b[-1].c
+        return {"available": True, "ltp": ltp or c, "open": o, "last_close": c, "chg_pct": round((ltp or c) / o * 100 - 100, 2),
+                "below_open": c < o, "as_of": b[-1].end(1).strftime("%H:%M")}
+
+    def nifty_gate_block(self, side: str) -> str:
+        """'' if the NIFTY gate allows a `side` entry now, else the reason. Never guesses without index data."""
+        if not self.cfg.nifty_gate:
+            return ""
+        ns = self.nifty_state()
+        if ns["open"] is None or ns["last_close"] is None:
+            return "NIFTY gate: no NIFTY 50 candles yet"
+        if side == "SHORT" and not ns["below_open"]:
+            return "NIFTY gate: NIFTY not below its open"
+        if side == "LONG" and ns["last_close"] <= ns["open"]:
+            return "NIFTY gate: NIFTY not above its open"
+        return ""
+
     def on_ticks(self, ticks):
         with self.lock:
             for t in ticks:
                 self.last_tick = t.ts
                 q = self.quotes.get(t.token, (0.0, 0.0, 0.0))
                 self.quotes[t.token] = (t.bid or q[0], t.ask or q[1], t.ltp or q[2])
+                if self.universe and t.token == self.universe.index_token and t.token:
+                    if self.day != t.ts.date():
+                        self._new_day(t.ts.date())
+                    self.index_bars.extend(self.index_cb.on_tick(t.ts, t.ltp, 0))
+                    continue
                 st = self.stocks.get(t.token)
                 if st is None:
                     if t.token in self.opt_tokens:
@@ -209,6 +267,9 @@ class Engine:
                 m = b.close_due(now)
                 if m is not None:
                     self._on_minute(self.stocks[tok].sym, m)
+            m = self.index_cb.close_due(now)
+            if m is not None:
+                self.index_bars.append(m)
             for sym, a in list(self.agg.items()):
                 bar = a.flush_due(now)
                 if bar is not None:
@@ -387,11 +448,17 @@ class Engine:
         if (side == "LONG" and spot <= stop) or (side == "SHORT" and spot >= stop):
             self.store.set_signal_status(sid, "REJECTED: price already beyond the stop")
             return False, "price already beyond the stop"
+        gate = self.nifty_gate_block(side)
+        if gate:
+            self.store.set_signal_status(sid, f"REJECTED: {gate}")
+            self.store.event("NIFTY_GATE", s["sym"], sid=sid, reason=gate)
+            return False, gate
         q_eq = eq_qty(cfg, spot, stop)
         if cfg.instrument == "EQ":
             leg = Leg("NSE", st.sym, st.token, st.tick_size)
             qty, lots, lot, margin, est_px = q_eq, q_eq, 1, q_eq * spot / cfg.eq_leverage, spot
             buy_side = "BUY" if side == "LONG" else "SELL"
+            exp_entry = s["entry"] or spot          # the price the strategy/backtest assumes (signal candle close)
         else:
             opt = st.pick_option(side, spot, now.date(), cfg.opt_roll_days)
             if opt is None:
@@ -408,6 +475,7 @@ class Engine:
             lots = opt_lots(cfg, prem, opt.lot_size, delta, q_eq)
             lot, qty = opt.lot_size, lots * opt.lot_size
             margin, est_px = prem * qty, prem
+            exp_entry = ltp or prem
             leg = Leg("NFO", opt.tradingsymbol, opt.token, opt.tick_size)
             buy_side = "BUY"
             self.opt_tokens[opt.token] = (st, opt)
@@ -434,7 +502,7 @@ class Engine:
             day=day, sym=st.sym, side=side, mode=mode, instrument=cfg.instrument, tradingsymbol=leg.tradingsymbol,
             token=leg.token, exchange=leg.exchange, lot_size=lot, lots=lots, qty=qty, entry_spot=spot, stop0=stop,
             stop=stop, target=target, entry_px=est_px, status="PENDING", opened=now.isoformat(), margin=margin,
-            signal_id=sid, best=spot)
+            signal_id=sid, best=spot, exp_entry=round(exp_entry, 2), entry_spread_pct=spread_pct(self.book(leg.token)))
         self.store.set_signal_status(sid, f"TAKEN #{pid}")
         self.exits[pid] = ex
         self.open_syms.add(st.sym)
@@ -464,7 +532,8 @@ class Engine:
                                            gross=0.0, charges=0.0, closed=self.clock().isoformat(), qty=0)
                 self.exits.pop(pid, None)
                 return
-            upd = {"status": "OPEN", "entry_px": r.avg, "qty": r.filled, "entry_order": oid}
+            upd = {"status": "OPEN", "entry_px": r.avg, "qty": r.filled, "entry_order": oid,
+                   "entry_slip_pct": adverse_pct(side, p.get("exp_entry"), r.avg)}
             if p["instrument"] == "EQ":
                 upd["margin"] = r.filled * r.avg / self.cfg.eq_leverage
             else:
@@ -547,10 +616,24 @@ class Engine:
         leg = Leg(p["exchange"], p["tradingsymbol"], p["token"], tick)
         side = ("SELL" if p["side"] == "LONG" else "BUY") if p["instrument"] == "EQ" else "SELL"
         spot = spot or (self.ltp(st.token) if st else 0)
+        self.store.update_position(pid, exp_exit=self._expected_exit(p, reason, spot),
+                                   exit_spread_pct=spread_pct(self.book(p["token"])))
         if p["mode"] == "live" and self.live:
             self.exec.submit(self._fill_exit, pid, leg, side, spot, self.live)
         else:
             self._fill_exit(pid, leg, side, spot, self.paper)
+
+    def _expected_exit(self, p, reason, spot) -> float | None:
+        """What the strategy/backtest would book: the stop or target level when one was hit, else the price now."""
+        if p["instrument"] == "EQ":
+            ex = self.exits.get(p["id"])
+            if reason == "STOP":
+                return ex.stop if ex else p["stop"]
+            if reason == "TARGET" and p.get("target"):
+                return p["target"]
+            return spot or None
+        bid, ask, ltp = self.book(p["token"])
+        return ltp or bid or None
 
     def _fill_exit(self, pid, leg, side, spot, broker):
         p = self.store.position(pid)
@@ -583,9 +666,21 @@ class Engine:
             else:
                 gross = (px - p["entry_px"]) * q
                 ch = costs.round_trip("OPT", p["entry_px"], px, q, self.s.charges)
+            exp_exit = p.get("exp_exit") or self._expected_exit(p, reason, spot)
+            ex_side = ("SELL" if p["side"] == "LONG" else "BUY") if p["instrument"] == "EQ" else "SELL"
+            en_side = "BUY" if ex_side == "SELL" else "SELL"
+            ent_slip = p.get("entry_slip_pct")
+            ext_slip = adverse_pct(ex_side, exp_exit, px)
+            cost = 0.0
+            if p.get("exp_entry"):
+                cost += (p["entry_px"] - p["exp_entry"]) * q * (1 if en_side == "BUY" else -1)
+            if exp_exit:
+                cost += (exp_exit - px) * q * (1 if ex_side == "SELL" else -1)
             self.store.update_position(pid, status="CLOSED", exit_px=px, exit_spot=spot, closed=self.clock().isoformat(),
                                        gross=round(gross, 2), charges=round(ch, 2), pnl=round(gross - ch, 2),
-                                       exit_reason=reason)
+                                       exit_reason=reason, exp_exit=round(exp_exit, 2) if exp_exit else None,
+                                       exit_slip_pct=ext_slip, slip_cost=round(cost, 2),
+                                       entry_slip_pct=ent_slip)
             self.exits.pop(pid, None)
             self.store.event("EXIT", p["sym"], pid=pid, reason=reason, px=px, pnl=round(gross - ch, 2))
             self.version += 1
@@ -667,7 +762,7 @@ class Engine:
                 "feed": self.feed_status, "simulated": self.s.feed == "sim", "token_ok": self.token_ok,
                 "warming": self.warming, "stocks": len(self.stocks), "instrument": self.cfg.instrument,
                 "tf": self.cfg.tf, "entry_window": [self.cfg.entry_start, self.cfg.entry_end],
-                "square_off": self.cfg.square_off,
+                "square_off": self.cfg.square_off, "nifty": self.nifty_state(), "nifty_gate": self.cfg.nifty_gate,
                 "day": {"realised": round(realised, 2), "unrealised": round(self.unrealised(), 2),
                         "trades": len([p for p in todays if p["qty"]]),
                         "margin_used": round(sum(p.get("margin") or 0 for p in open_pos), 2), "capital": self.cfg.capital},

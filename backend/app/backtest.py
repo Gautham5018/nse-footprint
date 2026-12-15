@@ -28,6 +28,8 @@ from . import costs
 from .config import IST, Charges, StrategyConfig, hm
 from .risk import eq_qty, opt_lots, ret5_before
 from .optpricing import bs, modelled_expiry, nearest_strike, realised_vol, years_to
+from .instruments import INDEX_SYM
+from .robust import robustness
 from .strategy import Bar, DaySetup, Exits, Signal, atr, square_off_due
 
 log = logging.getLogger("backtest")
@@ -331,6 +333,39 @@ def _play(sym, day, sig, bars, k, cfg, ch, daily, lot, step) -> Trade:
     return t
 
 
+def nifty_gate_filter(trades: list[Trade], store, start: str, end_x: str, base_tf: int) -> tuple[list[Trade], list[dict]]:
+    """Keep a SHORT only if NIFTY 50's last candle CLOSED at or before the entry is below the day's open (LONG: above).
+    Uses cached NIFTY 50 candles; a day without them rejects the trade rather than guessing."""
+    by_day: dict[str, list[tuple]] = defaultdict(list)
+    for r in store.candles(INDEX_SYM, start, end_x):
+        by_day[r[0][:10]].append(r)
+    keep, gated = [], []
+    for t in trades:
+        rows = by_day.get(t.day)
+        reason = ""
+        if not rows:
+            reason = "NIFTY gate: no NIFTY 50 candles"
+        else:
+            o = rows[0][1]
+            closed = [r for r in rows if _hhmm_plus(r[0][11:16], base_tf) <= t.entry_t]
+            if not closed:
+                reason = "NIFTY gate: no closed NIFTY candle yet"
+            else:
+                c = closed[-1][4]
+                if (t.side == "SHORT" and not c < o) or (t.side == "LONG" and not c > o):
+                    reason = "NIFTY gate"
+        if reason:
+            gated.append({"day": t.day, "sym": t.sym, "side": t.side, "at": t.entry_t, "reason": reason})
+        else:
+            keep.append(t)
+    return keep, gated
+
+
+def _hhmm_plus(hhmm: str, minutes: int) -> str:
+    h, m = int(hhmm[:2]), int(hhmm[3:5]) + minutes
+    return f"{h + m // 60:02d}:{m % 60:02d}"
+
+
 def apply_portfolio(trades: list[Trade], cfg: StrategyConfig) -> None:
     """Pass 2: walk trades in entry order and apply the live risk limits. Sets taken/skip/pnl/margin in place."""
     use_opt = cfg.instrument == "OPT"
@@ -468,6 +503,7 @@ def summarise(trades: list[Trade], rejected: list[dict], cfg: StrategyConfig, me
         "signals": {"total": len(trades) + len(rejected), "passed_filters": len(trades), "taken": len(taken),
                     "rejected_by_filters": dict(rej), "skipped_by_risk": dict(skip)},
         "curve": curve,
+        "robustness": robustness([(t.day, t.pnl) for t in taken], cfg.capital),
         "by_side": breakdown(taken, lambda t: t.side),
         "by_time": breakdown(taken, lambda t: _bucket_time(t.entry_t)),
         "by_stop": breakdown(taken, lambda t: _band(t.stop_pct, [0, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0])),
@@ -494,7 +530,7 @@ def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end:
                 by_sym.setdefault(sy, {}).setdefault(d, []).append(hhmm)
     syms = sorted(by_sym) if alerts else (cfg.symbols() if cfg.universe == "custom" and cfg.symbols() else None)
     if syms is None:
-        have = [r[0] for r in store.x("SELECT DISTINCT sym FROM candles ORDER BY sym")]
+        have = [r[0] for r in store.x("SELECT DISTINCT sym FROM candles ORDER BY sym") if r[0] != INDEX_SYM]
         syms = sorted(set(have) & set(universe.stocks)) if universe else have
         syms = syms or have
     end_x = (date.fromisoformat(end) + timedelta(days=1)).isoformat()
@@ -521,6 +557,9 @@ def run(store, universe, cfg: StrategyConfig, charges: Charges, start: str, end:
                                     step, tick, stop_flag, warmup_before=start)
         trades += tr
         rejected += rj
+    if cfg.nifty_gate:
+        trades, gated = nifty_gate_filter(trades, store, start, end_x, base_tf)
+        rejected += gated
     apply_portfolio(trades, cfg)
     days = sorted({t.day for t in trades})
     meta = {"start": start, "end": end, "stocks": len(syms) - len(missing), "missing": missing[:50],

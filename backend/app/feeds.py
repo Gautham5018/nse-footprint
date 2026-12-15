@@ -1,7 +1,8 @@
 """Tick sources.
 
-* KiteFeed — live Kite WebSocket. Stocks in QUOTE mode (LTP + cumulative volume), option legs of open trades in
-  FULL mode (5-level depth for paper fills and exits). One connection, up to Kite's 3000 instruments.
+* KiteFeed — live Kite WebSocket. Stocks and NIFTY 50 in FULL mode (LTP, volume, best bid/ask for paper fills and the
+  slippage tracker; QUOTE mode if FP_STOCK_DEPTH=0), option legs of open trades in FULL mode. One connection, up to
+  Kite's 3000 instruments.
 * SimFeed  — SIMULATED ticks for after-hours UI testing only. Never real data; the UI shows a SIMULATED banner.
 """
 from __future__ import annotations
@@ -48,9 +49,10 @@ def parse_kite(raw: dict) -> Tick:
 
 
 class KiteFeed:
-    def __init__(self, api_key, access_token, tokens, on_ticks, on_status):
+    def __init__(self, api_key, access_token, tokens, on_ticks, on_status, depth: bool = True):
         from kiteconnect import KiteTicker
         self.tokens, self.full, self.on_ticks_cb, self.on_status = list(tokens), set(), on_ticks, on_status
+        self.depth = depth          # FULL mode for stocks: best bid/ask for paper fills and the slippage tracker
         self.ws = None
         self.kws = KiteTicker(api_key, access_token, reconnect=True, reconnect_max_tries=300, reconnect_max_delay=30)
         self.kws.on_connect = self._connect
@@ -63,7 +65,7 @@ class KiteFeed:
     def _connect(self, ws, resp):
         self.ws = ws
         ws.subscribe(self.tokens)
-        ws.set_mode(ws.MODE_QUOTE, self.tokens)
+        ws.set_mode(ws.MODE_FULL if self.depth else ws.MODE_QUOTE, self.tokens)
         if self.full:
             ws.subscribe(list(self.full))
             ws.set_mode(ws.MODE_FULL, list(self.full))
@@ -144,6 +146,10 @@ class SimFeed:
                 st["vol"] += self.rng.randint(200, 2000) * (3 if mins < 30 else 1)
                 px = round(round(st["px"] / s.tick_size) * s.tick_size, 2)
                 ticks.append(Tick(s.token, self.now, px, st["vol"], px - s.tick_size, px + s.tick_size))
+            if self.u.index_token:          # SIMULATED index: 20000 × average move of the simulated stocks
+                avg = sum(self.state[s.token]["px"] / self.state[s.token]["o"] for s in self.u.stocks.values()) / len(self.u.stocks)
+                ix = round(20000 * avg, 2)
+                ticks.append(Tick(self.u.index_token, self.now, ix, 0, 0.0, 0.0))
             for tok in list(self.full):
                 if tok in opts:
                     bid, ask, prem = self.quote(tok)
@@ -173,7 +179,10 @@ def sim_universe() -> Universe:
             for kind in ("CE", "PE"):
                 opts.append(Opt(f"{name}{int(K)}{kind}", 800000 + k * 100 + (j + 10) * 2 + (kind == "PE"), exp, K, kind, 500, 0.05))
         stocks[name] = Stock(name, 900001 + k, 0.05, 500, opts)
-    return Universe(stocks, today.isoformat())
+    return Universe(stocks, today.isoformat(), SIM_INDEX_TOKEN)
+
+
+SIM_INDEX_TOKEN = 900100
 
 
 def nta_token(url: str) -> str | None:

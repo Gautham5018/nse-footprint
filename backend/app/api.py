@@ -16,7 +16,9 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSoc
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
+from . import backtest as bt
 from .backtest import parse_alerts
+from .insights import daily_check, recent_days, slippage_report, watchlist
 from .config import CHOICES, IST, PRESETS, SCHEMA, StrategyConfig
 from .reports import group_stats, pnl_report
 from .store import today
@@ -235,6 +237,75 @@ def build_app(engine, settings, history=None, backtests=None, on_startup=None) -
                 "pnl": pnl_report(closed), "signals": engine.store.signals(None, 300),
                 "events": engine.store.events(80), "today": today(), "mode": mode}
 
+    # ---- insights ----
+    def _closed(mode):
+        if mode not in ("paper", "live", "all"):
+            raise HTTPException(400, "mode must be paper, live or all")
+        return engine.store.closed_positions(None if mode == "all" else mode)
+
+    @app.get("/api/slippage")
+    def slippage(request: Request, mode: str = "all"):
+        guard(request)
+        return slippage_report(_closed(mode), engine.cfg.eq_slippage_pct) | {"mode": mode}
+
+    @app.get("/api/watchlist")
+    def watch(request: Request):
+        guard(request)
+        live = {}
+        if engine.universe:
+            for st in engine.universe.stocks.values():
+                ltp = engine.ltp(st.token)
+                if ltp:
+                    live[st.sym] = (ltp, None)
+        return watchlist(engine.store, engine.universe, today(), live) | {"nifty": engine.nifty_state()}
+
+    daily_cache: dict = {}
+
+    def _daily(mode: str, days: int):
+        if not (1 <= days <= 60):
+            raise HTTPException(400, "days must be 1–60")
+        closed = _closed(mode)
+        ds = recent_days(closed, engine.store, days, today())
+        if not ds:
+            return {"rows": [], "note": "no stored candles yet — download history first"}
+        key = (mode, days, engine.store.candle_coverage()["last"], len(closed), str(engine.cfg.to_dict()))
+        if key not in daily_cache:
+            res = bt.run(engine.store, engine.universe, engine.cfg, settings.charges, ds[0], ds[-1], settings.history_tf)
+            daily_cache.clear()
+            daily_cache[key] = {"rows": daily_check(closed, res["trades"], ds), "from": ds[0], "to": ds[-1],
+                                "note": "Backtest = current live settings on stored Kite candles for the same days "
+                                        "(history refreshes after each close, so today appears after 15:45)."}
+        return daily_cache[key]
+
+    @app.get("/api/journal/daily")
+    def journal_daily(request: Request, mode: str = "paper", days: int = 20):
+        guard(request)
+        return _daily(mode, days)
+
+    @app.get("/api/journal/daily.csv")
+    def journal_daily_csv(request: Request, mode: str = "paper", days: int = 20):
+        guard(request)
+        rows = _daily(mode, days)["rows"]
+        buf = io.StringIO()
+        if rows:
+            w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        return PlainTextResponse(buf.getvalue(), media_type="text/csv",
+                                 headers={"Content-Disposition": f'attachment; filename="journal-{mode}-{days}d.csv"'})
+
+    @app.get("/api/slippage.csv")
+    def slippage_csv(request: Request, mode: str = "all"):
+        guard(request)
+        rows = slippage_report(_closed(mode), engine.cfg.eq_slippage_pct)["trades"]
+        buf = io.StringIO()
+        if rows:
+            w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        return PlainTextResponse(buf.getvalue(), media_type="text/csv",
+                                 headers={"Content-Disposition": f'attachment; filename="slippage-{mode}.csv"'})
+
     # ---- history ----
     @app.get("/api/history")
     def hist(request: Request):
@@ -250,7 +321,7 @@ def build_app(engine, settings, history=None, backtests=None, on_startup=None) -
         guard(request)
         if not engine.universe:
             raise HTTPException(409, "universe not loaded yet — needs today's Kite login")
-        return ok_or_409(history.start(engine.kite, [(s.sym, s.token) for s in engine.universe.stocks.values()]))
+        return ok_or_409(history.start(engine.kite, engine.universe.history_rows()))
 
     @app.post("/api/history/cancel")
     def hist_cancel(request: Request):

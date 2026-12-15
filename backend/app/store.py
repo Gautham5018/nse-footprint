@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS positions(id INTEGER PRIMARY KEY, day TEXT, sym TEXT,
 CREATE TABLE IF NOT EXISTS candles(sym TEXT, t TEXT, o REAL, h REAL, l REAL, c REAL, v REAL, PRIMARY KEY(sym, t));
 CREATE TABLE IF NOT EXISTS daily(sym TEXT, d TEXT, c REAL, PRIMARY KEY(sym, d));
 CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, created TEXT, name TEXT, config TEXT, summary TEXT, result TEXT);
+CREATE TABLE IF NOT EXISTS fut_daily(sym TEXT, d TEXT, c REAL, oi REAL, PRIMARY KEY(sym, d));
+CREATE TABLE IF NOT EXISTS daily_ohlc(sym TEXT, d TEXT, o REAL, h REAL, l REAL, c REAL, v REAL, PRIMARY KEY(sym, d));
 CREATE INDEX IF NOT EXISTS ix_pos_day ON positions(day);
 CREATE INDEX IF NOT EXISTS ix_sig_day ON signals(day);
 CREATE INDEX IF NOT EXISTS ix_candles_t ON candles(t);
@@ -41,6 +43,17 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         self.lock = threading.RLock()
+        self._migrate()
+
+    # columns added after the first release (ALTER TABLE is a no-op when they already exist)
+    POSITION_COLUMNS = {"exp_entry": "REAL", "exp_exit": "REAL", "entry_spread_pct": "REAL", "exit_spread_pct": "REAL",
+                        "entry_slip_pct": "REAL", "exit_slip_pct": "REAL", "slip_cost": "REAL"}
+
+    def _migrate(self):
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(positions)").fetchall()}
+        for col, typ in self.POSITION_COLUMNS.items():
+            if col not in have:
+                self.db.execute(f"ALTER TABLE positions ADD COLUMN {col} {typ}")
 
     def x(self, sql, args=()):
         with self.lock:
@@ -125,6 +138,22 @@ class Store:
 
     def save_daily(self, sym: str, rows: list[tuple]):
         self.many("INSERT OR REPLACE INTO daily(sym,d,c) VALUES(?,?,?)", [(sym, *r) for r in rows])
+
+    def save_fut_daily(self, sym: str, rows: list[tuple]):
+        """rows: (d, close, oi) of the near-month future."""
+        self.many("INSERT OR REPLACE INTO fut_daily(sym,d,c,oi) VALUES(?,?,?,?)", [(sym, *r) for r in rows])
+
+    def fut_daily(self, sym: str, n: int = 10) -> list[tuple]:
+        return [tuple(r) for r in self.x("SELECT d,c,oi FROM fut_daily WHERE sym=? ORDER BY d DESC LIMIT ?",
+                                         (sym, n)).fetchall()][::-1]
+
+    def save_daily_ohlc(self, sym: str, rows: list[tuple]):
+        """rows: (d, o, h, l, c, v) from Kite daily candles."""
+        self.many("INSERT OR REPLACE INTO daily_ohlc(sym,d,o,h,l,c,v) VALUES(?,?,?,?,?,?,?)", [(sym, *r) for r in rows])
+
+    def daily_ohlc(self, sym: str, n: int = 60) -> list[tuple]:
+        return [tuple(r) for r in self.x("SELECT d,o,h,l,c,v FROM daily_ohlc WHERE sym=? ORDER BY d DESC LIMIT ?",
+                                         (sym, n)).fetchall()][::-1]
 
     def candles(self, sym: str, start: str, end: str) -> list[tuple]:
         return [tuple(r) for r in self.x("SELECT t,o,h,l,c,v FROM candles WHERE sym=? AND t>=? AND t<? ORDER BY t",
