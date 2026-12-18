@@ -30,9 +30,11 @@ def env(name: str, default):
 
 # Allowed values for the enumerated settings (validated on every update from the UI or API).
 CHOICES = {
+    "setup": ("early_move", "zone_break"),
+    "zone_level": ("va", "poc"),
     "direction": ("both", "long", "short"),
     "instrument": ("EQ", "OPT"),
-    "stop_mode": ("extreme", "pct", "atr"),
+    "stop_mode": ("extreme", "pct", "atr", "zone"),
     "eq_sizing": ("capital", "risk"),
     "opt_sizing": ("capital", "delta", "lots"),
     "opt_pricing": ("modelled", "kite"),
@@ -43,12 +45,18 @@ CHOICES = {
 # Human labels and groups for the UI form; order here is the order on screen.
 SCHEMA = [
     ("Setup", [
+        ("setup", "Setup (early_move = early move then POC break; zone_break = break out of the high-volume zone on volume)", "choice", list(CHOICES["setup"])),
         ("tf", "Signal timeframe (min)", "int", [1, 3, 5, 15]),
         ("early_bars", "Early window (first N candles)", "int", None),
         ("early_move_min_pct", "Early move at least (%)", "float", None),
         ("early_move_max_pct", "Early move at most (%)", "float", None),
         ("row_frac_pct", "Profile row size (% of price)", "float", None),
         ("direction", "Direction", "choice", list(CHOICES["direction"])),
+        ("zone_level", "Zone break: level to break (va = value-area edge, poc = POC line)", "choice", list(CHOICES["zone_level"])),
+        ("zone_va_pct", "Zone break: value area = share of the day's volume (%)", "float", None),
+        ("zone_min_bars", "Zone break: candles that build the zone before a break counts", "int", None),
+        ("zone_vol_mult", "Zone break: break candle volume ≥ × average of last N candles", "float", None),
+        ("zone_vol_lookback", "Zone break: N candles for the volume average", "int", None),
     ]),
     ("Entry", [
         ("entry_start", "First entry at", "time", None),
@@ -129,6 +137,12 @@ class StrategyConfig:
     early_move_max_pct: float = env("EARLY_MOVE_MAX_PCT", 10.0)
     row_frac_pct: float = env("ROW_FRAC_PCT", 0.05)
     direction: str = env("DIRECTION", "both")
+    setup: str = env("SETUP", "early_move")
+    zone_level: str = env("ZONE_LEVEL", "va")
+    zone_va_pct: float = env("ZONE_VA_PCT", 70.0)
+    zone_min_bars: int = env("ZONE_MIN_BARS", 6)
+    zone_vol_mult: float = env("ZONE_VOL_MULT", 1.5)
+    zone_vol_lookback: int = env("ZONE_VOL_LOOKBACK", 6)
     # entry
     entry_start: str = env("ENTRY_START", "09:20")
     entry_end: str = env("ENTRY_END", "11:00")
@@ -251,6 +265,12 @@ class StrategyConfig:
             raise ValueError("EMA gaps must be ≥ 0 and the safety R > 0")
         if self.short_ema_gap_max_pct < 0 or (self.short_ema_gap_max_pct and self.short_ema_gap_max_pct <= self.short_ema_gap_pct):
             raise ValueError("short EMA gap max must be 0 (off) or above the minimum gap")
+        if not (30 <= self.zone_va_pct <= 95):
+            raise ValueError("zone_va_pct must be 30–95")
+        if not (2 <= self.zone_min_bars <= 60) or not (1 <= self.zone_vol_lookback <= 30) or self.zone_vol_mult < 0:
+            raise ValueError("zone: min bars 2–60, volume lookback 1–30, volume multiple ≥ 0")
+        if self.stop_mode == "zone" and self.setup != "zone_break":
+            raise ValueError("stop_mode zone needs setup zone_break")
         if not (0 <= self.stop_floor_pct <= 5):
             raise ValueError("stop_floor_pct must be 0–5")
         if self.opt_trail_act_pct < 0 or not (0 < self.opt_trail_keep_pct < 100):

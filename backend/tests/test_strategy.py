@@ -144,3 +144,36 @@ def test_short_stop_triggers_on_close_only():
     assert ex.safety_stop() == 104.0           # exchange SL 1R beyond for live equity
     lng = Exits("LONG", 100.0, 98.0, cfg())
     assert lng.hit(101, 97.5, 100) == (98.0, "STOP")   # longs unchanged: touch
+
+
+def _zone_path(break_vol):
+    """30 min of balance around 1000 (the high-volume zone), then a candle that closes below it on `break_vol`."""
+    bal = [(1000, 1003, 997, 1001, 5000), (1001, 1003, 998, 999, 5000), (999, 1002, 997, 1000, 5000),
+           (1000, 1003, 998, 1002, 5000), (1002, 1003, 998, 999, 5000), (999, 1002, 997, 1001, 5000),
+           (1001, 1002, 998, 1000, 5000)]
+    return bal + [(1000, 1000, 990, 991, break_vol)]
+
+
+def zcfg(**kw):
+    return cfg(setup="zone_break", short_ema_gap_pct=0.0, short_ema_gap_max_pct=0.0, stop_floor_pct=0.0, **kw)
+
+
+def test_zone_break_short_needs_volume_and_uses_prior_profile():
+    c = zcfg(zone_vol_mult=1.5, stop_mode="zone")
+    d = DaySetup("X", c)
+    sigs = [s for b in bars(_zone_path(12000)) for s in d.on_bar(b)]
+    assert len(sigs) == 1 and sigs[0].side == "SHORT" and sigs[0].accepted
+    s = sigs[0]
+    assert s.details["vol_x"] >= 2 and s.details["val"] < 1000 < s.details["vah"]
+    assert s.entry == 991 and abs(s.stop - s.poc) < 1e-6 and s.stop > s.entry       # stop back at the POC
+    d2 = DaySetup("X", c)
+    assert not [s for b in bars(_zone_path(6000)) for s in d2.on_bar(b)]             # same break, weak volume → nothing
+
+
+def test_zone_break_poc_level_and_validation():
+    d = DaySetup("X", zcfg(zone_level="poc", zone_vol_mult=1.5))
+    sigs = [s for b in bars(_zone_path(12000)) for s in d.on_bar(b)]
+    assert sigs and sigs[0].side == "SHORT"
+    import pytest
+    with pytest.raises(ValueError):
+        cfg(stop_mode="zone")                                                         # zone stop needs the zone setup

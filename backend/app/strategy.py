@@ -209,7 +209,10 @@ class DaySetup:
         k = len(self.bars) - 1
         out: list[Signal] = []
         poc = self.poc_before
+        zone = self.profile.value_area(cfg.zone_va_pct / 100) if cfg.setup == "zone_break" else None
         self.profile.add(bar)
+        if cfg.setup == "zone_break":
+            return self._zone_bar(k, bar, poc, zone)
         o = self.bars[0].o
         lo_i, hi_i = self.early_extremes(k)
         for side in ("LONG", "SHORT"):
@@ -251,7 +254,59 @@ class DaySetup:
                 self.done[other] = True
         return out
 
-    def _make(self, side, k, poc, move, ext, ext_i) -> Signal:
+    def _zone_bar(self, k: int, bar: Bar, poc: float | None, zone: tuple[float, float] | None) -> list[Signal]:
+        """zone_break: price builds a high-volume zone (value area around the POC of the profile from the open);
+        a candle that CLOSES out of it — above the upper edge for a long, below the lower edge for a short (or across
+        the POC line with zone_level=poc) — on volume ≥ zone_vol_mult × the average of the previous candles is the
+        signal. Uses only the profile built from candles before this one, so no look-ahead."""
+        cfg, out = self.cfg, []
+        if poc is None or zone is None or k < cfg.zone_min_bars:
+            for side in ("LONG", "SHORT"):
+                if not self.done[side]:
+                    self.status[side] = "building zone"
+            return out
+        val, vah = zone
+        prev = self.bars[max(0, k - cfg.zone_vol_lookback):k]
+        avg_v = sum(b.v for b in prev) / len(prev) if prev else 0.0
+        vol_x = bar.v / avg_v if avg_v else 0.0
+        prev_c, c = self.bars[k - 1].c, bar.c
+        for side in ("LONG", "SHORT"):
+            if self.done[side]:
+                continue
+            if cfg.zone_level == "poc":
+                lvl = poc
+                crossed = (prev_c <= lvl < c) if side == "LONG" else (prev_c >= lvl > c)
+            else:
+                lvl = vah if side == "LONG" else val
+                inside = val <= prev_c <= vah
+                crossed = inside and (c > vah if side == "LONG" else c < val)
+            self.status[side] = f"zone {val:.2f}–{vah:.2f}, POC {poc:.2f}"
+            if not crossed:
+                continue
+            if vol_x < cfg.zone_vol_mult:
+                self.status[side] += f" · break on low volume ({vol_x:.1f}×)"
+                continue                                  # keep watching for a break with volume
+            end = bar.end(cfg.tf)
+            win = _in_window(end, cfg.entry_start, cfg.entry_end)
+            if win < 0:
+                continue
+            ext_i = (min(range(k + 1), key=lambda i: (self.bars[i].l, i)) if side == "LONG"
+                     else max(range(k + 1), key=lambda i: (self.bars[i].h, -i)))
+            ext = self.bars[ext_i].l if side == "LONG" else self.bars[ext_i].h
+            brk = (c - lvl) / lvl * 100 if side == "LONG" else (lvl - c) / lvl * 100
+            sig = self._make(side, k, poc, brk, ext, ext_i, zone=(val, poc, vah), level=lvl)
+            sig.details.update(val=round(val, 2), vah=round(vah, 2), vol_x=round(vol_x, 2))
+            if win > 0:
+                sig.accepted, sig.reason = False, "after entry window"
+            out.append(sig)
+            self.signals.append(sig)
+            self.done[side] = True
+            self.status[side] = ("SIGNAL " if sig.accepted else "skipped: " + sig.reason + " ") + end.strftime("%H:%M")
+            if sig.accepted and cfg.one_trade_per_stock:
+                self.done["SHORT" if side == "LONG" else "LONG"] = True
+        return out
+
+    def _make(self, side, k, poc, move, ext, ext_i, zone=None, level=None) -> Signal:
         cfg, bar = self.cfg, self.bars[k]
         entry = bar.c
         if cfg.stop_mode == "extreme":
@@ -259,6 +314,12 @@ class DaySetup:
             raw = min(b.l for b in day) if side == "LONG" else max(b.h for b in day)
         elif cfg.stop_mode == "pct":
             raw = entry * (1 - cfg.stop_pct / 100) if side == "LONG" else entry * (1 + cfg.stop_pct / 100)
+        elif cfg.stop_mode == "zone" and zone is not None:
+            val, zpoc, vah = zone            # back inside the zone: VA edge break → stop at the POC; POC break → far edge
+            if cfg.zone_level == "poc":
+                raw = val if side == "LONG" else vah
+            else:
+                raw = zpoc
         else:
             a = atr(self.bars[:k + 1]) * cfg.stop_atr_mult
             raw = entry - a if side == "LONG" else entry + a
@@ -292,7 +353,8 @@ class DaySetup:
         end = bar.end(cfg.tf)
         return Signal(self.sym, side, bar.t.isoformat(), end.isoformat(), round(entry, 2), stop, round(poc, 2),
                       round(move, 2), ext, self.bars[ext_i].t.isoformat(), round(stop_pct, 2), strong, ok,
-                      reason or f"{'reclaimed' if side == 'LONG' else 'lost'} POC {poc:.2f}", sd)
+                      reason or (f"broke {'above' if side == 'LONG' else 'below'} zone {level:.2f} on volume" if level is not None
+                                 else f"{'reclaimed' if side == 'LONG' else 'lost'} POC {poc:.2f}"), sd)
 
 
 class Exits:
